@@ -26,6 +26,12 @@ gate:
   timeout: 1800
   image: flake
 
+# The oracle entrypoints a spec may name (exophial docs/plans/i1-closed-entrypoints.md): an oracle
+# runs only a tracked file listed here. scripts/decls.sh runs the Lean executable `decls`
+# (Tools/Decls.lean).
+oracle_entrypoints:
+  - "scripts/decls.sh"
+
 # Where `exophial spec generate` writes unified spec instances (repo-relative).
 spec_dir: "contracts/specs"
 
