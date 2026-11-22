@@ -9,6 +9,9 @@ synonyms. A new term enters here before it enters a document or the code (armada
   `implements … via` (armada-laconic `glossary.md`, "Charter").
 - **Chart** (n) — a state machine that a `machine` declaration states: its state type, its
   invariant, and its calls (armada-laconic `glossary.md`, "Chart").
+- **Construct** (n) — one type or combinator of the contract library (`Charter/Contract.lean`),
+  with its Solidity form, its source lemma, and for each compiler profile its bytecode block
+  pattern and its walk lemma (armada-laconic `glossary.md`, "Construct").
 - **Embedding** (n) — a field of one chart that holds the state of another chart and changes only
   through the other chart's calls (armada-laconic `glossary.md`, "Embedding").
 - **Gate** (n) — one check that runs, with an id, a kind (static, mutation or execution), the

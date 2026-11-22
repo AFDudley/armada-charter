@@ -1,0 +1,217 @@
+/-
+  The contract library: the `Contract` monad, the storage and ABI types, and the constructs a
+  `contract` declaration writes its functions in. Each construct has one Solidity form
+  (`Construct.toSolidity`) and lemmas that state its behaviour. Design record: armada-laconic
+  `labbook/2026-11-11-concrete-specification-design.md` §1 (the monad) and §2 (the storage
+  types). Charter states no Armada or Nitro fact; an instance supplies its storage type `σ`
+  and its custom-error type `ε`.
+-/
+import Charter.Basic
+
+namespace Charter
+
+/-! ## Value types -/
+
+/-- A 160-bit account address. -/
+structure Address where
+  val : Fin (2 ^ 160)
+  deriving DecidableEq, Repr
+
+/-- A 256-bit unsigned word. -/
+structure UInt256 where
+  val : Fin (2 ^ 256)
+  deriving DecidableEq, Repr
+
+/-- A 32-byte value, such as a hash or a commitment. -/
+structure Bytes32 where
+  val : Fin (2 ^ 256)
+  deriving DecidableEq, Repr
+
+/-! ## Storage types -/
+
+/-- A Solidity `mapping`: a total function, where an unwritten key reads the default value. -/
+structure Mapping (κ ν : Type) where
+  get : κ → ν
+
+/-- The mapping after one write. -/
+def Mapping.set [DecidableEq κ] (m : Mapping κ ν) (k : κ) (v : ν) : Mapping κ ν :=
+  ⟨fun k' => if k' = k then v else m.get k'⟩
+
+/-- A Solidity fixed-size array `T[n]`. -/
+structure FixedArray (n : Nat) (α : Type) where
+  get : Fin n → α
+
+/-- Values that share one storage slot, read and written together. -/
+structure Packed (α : Type) where
+  val : α
+
+/-! ## ABI -/
+
+/-- The big-endian 32-byte form of `n mod 2^256`, the ABI head of a static value. -/
+def wordBytes (n : Nat) : ByteArray :=
+  ⟨(Array.range 32).map fun i => (n / 2 ^ (8 * (31 - i)) % 256).toUInt8⟩
+
+/-- The number that a 32-byte word holds, or `none` when the input is not 32 bytes long. -/
+def wordValue (b : ByteArray) : Option Nat :=
+  if b.size = 32 then some (b.data.foldl (fun acc x => acc * 256 + x.toNat) 0) else none
+
+/-- A type that crosses the ABI boundary: its Solidity type name, its encoding, and its
+decoding. Calldata is decoded once, at the edge, into these types (design record §4). -/
+class AbiType (α : Type) where
+  solidityName : String
+  encode : α → ByteArray
+  decode : ByteArray → Option α
+
+instance : AbiType UInt256 where
+  solidityName := "uint256"
+  encode x := wordBytes x.val.val
+  decode b := (wordValue b).bind fun n => if h : n < 2 ^ 256 then some ⟨⟨n, h⟩⟩ else none
+
+instance : AbiType Bytes32 where
+  solidityName := "bytes32"
+  encode x := wordBytes x.val.val
+  decode b := (wordValue b).bind fun n => if h : n < 2 ^ 256 then some ⟨⟨n, h⟩⟩ else none
+
+instance : AbiType Address where
+  solidityName := "address"
+  encode x := wordBytes x.val.val
+  decode b := (wordValue b).bind fun n => if h : n < 2 ^ 160 then some ⟨⟨n, h⟩⟩ else none
+
+/-! ## The monad -/
+
+/-- A call to a token contract that a construct makes. -/
+inductive TokenCall where
+  | transfer (to : Address) (amount : UInt256)
+  | transferFrom (src dst : Address) (amount : UInt256)
+
+/-- The external world a call can reach. Its behaviour is a hypothesis of each proof, not a
+model of the other contracts (design record §1). -/
+structure World where
+  /-- Whether the token at the address accepts the call. -/
+  tokenAccepts : Address → TokenCall → Bool
+  /-- The return data of an external call, or `none` when the callee reverts. -/
+  call : Address → ByteArray → Option ByteArray
+
+/-- The context of one call. -/
+structure Env where
+  caller : Address
+  value : UInt256
+  self : Address
+  ext : World
+
+/-- A log entry. -/
+structure Event where
+  topics : List Bytes32
+  data : ByteArray
+
+/-- The outcome of a contract function: a value, the new storage and the logs; or a revert
+with a custom-error value. A revert carries no string. -/
+inductive Result (σ ε α : Type) where
+  | ok (a : α) (s : σ) (logs : List Event)
+  | revert (e : ε)
+
+/-- A contract function over storage `σ` with custom errors `ε` and result `α`. -/
+def Contract (σ ε α : Type) := Env → σ → Result σ ε α
+
+instance : Monad (Contract σ ε) where
+  pure a := fun _ s => .ok a s []
+  bind x f := fun env s =>
+    match x env s with
+    | .ok a s₁ logs₁ =>
+      match f a env s₁ with
+      | .ok b s₂ logs₂ => .ok b s₂ (logs₁ ++ logs₂)
+      | .revert e => .revert e
+    | .revert e => .revert e
+
+/-! ## Constructs -/
+
+namespace Contract
+
+/-- Read a storage field. -/
+def getField (field : σ → α) : Contract σ ε α :=
+  fun _ s => .ok (field s) s []
+
+/-- Write a storage field. -/
+def setField (set : α → σ → σ) (a : α) : Contract σ ε Unit :=
+  fun _ s => .ok () (set a s) []
+
+/-- Read one entry of a storage mapping. -/
+def mapRead (field : σ → Mapping κ ν) (k : κ) : Contract σ ε ν :=
+  fun _ s => .ok ((field s).get k) s []
+
+/-- Write one entry of a storage mapping. -/
+def mapWrite [DecidableEq κ] (field : σ → Mapping κ ν) (set : Mapping κ ν → σ → σ)
+    (k : κ) (v : ν) : Contract σ ε Unit :=
+  fun _ s => .ok () (set ((field s).set k v) s) []
+
+/-- Revert with `e` unless `c` holds. -/
+def require (c : Bool) (e : ε) : Contract σ ε Unit :=
+  fun _ s => if c then .ok () s [] else .revert e
+
+/-- Append a log entry. -/
+def emit (ev : Event) : Contract σ ε Unit :=
+  fun _ s => .ok () s [ev]
+
+/-- Call a token contract; revert with `e` when the token does not accept the call. -/
+def tokenCall (token : Address) (c : TokenCall) (e : ε) : Contract σ ε Unit :=
+  fun env s => if env.ext.tokenAccepts token c then .ok () s [] else .revert e
+
+/-- Call another contract and return its return data; revert with `e` when the callee reverts. -/
+def extCall (target : Address) (data : ByteArray) (e : ε) : Contract σ ε ByteArray :=
+  fun env s =>
+    match env.ext.call target data with
+    | some out => .ok out s []
+    | none => .revert e
+
+/-- Run `body` for each index below `n`, after a check that `n` is at most `bound`
+(design record §4: every loop has a declared bound). -/
+def forBounded (n bound : Nat) (e : ε) (body : Nat → Contract σ ε Unit) : Contract σ ε Unit := do
+  require (decide (n ≤ bound)) e
+  (List.range n).forM body
+
+/-! ### Construct lemmas -/
+
+theorem require_ok (e : ε) (env : Env) (s : σ) :
+    (require true e : Contract σ ε Unit) env s = .ok () s [] := rfl
+
+theorem require_revert (e : ε) (env : Env) (s : σ) :
+    (require false e : Contract σ ε Unit) env s = .revert e := rfl
+
+theorem setField_getField (get : σ → α) (set : α → σ → σ) (hget : ∀ a s, get (set a s) = a)
+    (a : α) (env : Env) (s : σ) :
+    ((setField set a >>= fun _ => getField get) : Contract σ ε α) env s = .ok a (set a s) [] := by
+  sorry
+
+theorem mapWrite_mapRead [DecidableEq κ] (field : σ → Mapping κ ν) (set : Mapping κ ν → σ → σ)
+    (hfield : ∀ m s, field (set m s) = m) (k : κ) (v : ν) (env : Env) (s : σ) :
+    ((mapWrite field set k v >>= fun _ => mapRead field k) : Contract σ ε ν) env s
+      = .ok v (set ((field s).set k v) s) [] := by
+  sorry
+
+theorem forBounded_bound (n bound : Nat) (e : ε) (body : Nat → Contract σ ε Unit)
+    (h : bound < n) (env : Env) (s : σ) :
+    forBounded n bound e body env s = .revert e := by
+  sorry
+
+end Contract
+
+/-! ## Solidity forms -/
+
+/-- The constructs of the library, one constructor each. -/
+inductive Construct where
+  | getField | setField | mapRead | mapWrite | require | emit | tokenCall | extCall | forBounded
+  deriving DecidableEq, Repr
+
+/-- The Solidity text of each construct, with `$`-named holes that the emitter fills. -/
+def Construct.toSolidity : Construct → String
+  | .getField => "$x = $field;"
+  | .setField => "$field = $x;"
+  | .mapRead => "$x = $map[$key];"
+  | .mapWrite => "$map[$key] = $x;"
+  | .require => "if (!($cond)) revert $Error();"
+  | .emit => "emit $Event($args);"
+  | .tokenCall => "SafeERC20.$fn(IERC20($token), $args);"
+  | .extCall => "(bool ok, bytes memory $out) = $target.call($data); if (!ok) revert $Error();"
+  | .forBounded => "if ($n > $bound) revert $Error(); for (uint256 i = 0; i < $n; ++i) { $body }"
+
+end Charter

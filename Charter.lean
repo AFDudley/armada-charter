@@ -4,3 +4,4 @@
   `labbook/2026-11-20-temper-and-the-dsl.md` §3.
 -/
 import Charter.Basic
+import Charter.Contract
