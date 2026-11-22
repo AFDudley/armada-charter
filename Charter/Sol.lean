@@ -60,6 +60,8 @@ inductive Expr where
   | call (fn : String) (args : List Expr)
   /-- `S(args)`: a struct value. -/
   | structLit (name : String) (args : List Expr)
+  /-- `T(e)`: a conversion to a narrower or wider integer type. -/
+  | cast (ty : SolType) (e : Expr)
   deriving Repr, Inhabited
 
 /-- A statement. -/
@@ -198,6 +200,7 @@ partial def Expr.print : Expr → String
   | .abiDecode d t => s!"abi.decode({d.print}, ({t.print}))"
   | .call fn args => s!"{fn}({", ".intercalate (args.map Expr.print)})"
   | .structLit n args => s!"{n}({", ".intercalate (args.map Expr.print)})"
+  | .cast t e => s!"{t.print}({e.print})"
 
 partial def Stmt.print (ind : String) : Stmt → String
   | .decl t n v => s!"{ind}{t.printLocal} {n} = {v.print};\n"

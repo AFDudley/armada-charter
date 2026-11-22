@@ -40,6 +40,7 @@ syntax:50 charter_expr:51 " >= " charter_expr:51 : charter_expr
 syntax:35 charter_expr:36 " && " charter_expr:35 : charter_expr
 syntax:30 charter_expr:31 " || " charter_expr:30 : charter_expr
 syntax:max (name := encodeE) &"encode" "(" charter_expr,* ")" : charter_expr
+syntax:max (name := makeE) &"make" ident "(" charter_expr,* ")" : charter_expr
 
 declare_syntax_cat charter_key
 syntax "[" charter_expr "]" : charter_key
@@ -56,6 +57,8 @@ syntax (name := divR) &"divChecked" charter_expr:max charter_expr:max ident : ch
 syntax (name := callR) &"call" charter_expr:max charter_expr:max ident : charter_rhs
 syntax (name := decodeR) &"decode" charter_expr:max ident : charter_rhs
 syntax (name := valueR) &"value" charter_expr:max : charter_rhs
+syntax (name := widenR) &"widen" charter_expr:max : charter_rhs
+syntax (name := narrowR) &"narrow" charter_expr:max ident : charter_rhs
 syntax (name := fnR) ident "(" charter_expr,* ")" : charter_rhs
 
 declare_syntax_cat charter_stmt (behavior := both)
@@ -100,6 +103,8 @@ partial def solType (structs : IO.Ref StructTable) (ty : Expr) : MetaM Sol.SolTy
   let args := ty.getAppArgs
   match fn.constName? with
   | some ``Charter.UInt256 => return .uint256
+  | some ``Charter.UInt128 => return .uint128
+  | some ``Charter.UInt120 => return .uint120
   | some ``Charter.Bytes32 => return .bytes32
   | some ``Charter.Address => return .address
   | some ``Bool => return .bool
@@ -197,6 +202,12 @@ partial def transExpr (c : Ctx) (stx : TSyntax `charter_expr) : TermElabM (Term 
     let lean ← parts.foldlM (fun acc (l, _) => `($acc ++ Charter.AbiType.encode $l))
       (← `(ByteArray.empty))
     return (lean, ← `(Charter.Sol.Expr.abiEncode $(← quoteList (parts.map (·.2)))))
+  if stx.raw.getKind == ``makeE then
+    let s : Ident := ⟨stx.raw[1]⟩
+    let parts ← (exprArgs stx.raw[3]).mapM (transExpr c)
+    let args := parts.map (·.1)
+    return (← `((⟨$args,*⟩ : $s)),
+      ← `(Charter.Sol.Expr.structLit $(strLit s) $(← quoteList (parts.map (·.2)))))
   match stx with
   | `(charter_expr| $x:ident) =>
     return (c.ident x, ← `(Charter.Sol.Expr.ident $(strLit x)))
@@ -301,6 +312,21 @@ def transRhs (c : Ctx) (x : Ident) (ty : Term) (rhs : Syntax) :
   else if k == ``valueR then
     let (lv, sv) ← transExpr c ⟨rhs[1]⟩
     return (← `(pure $lv), #[← decl sv])
+  else if k == ``widenR then
+    let (lv, sv) ← transExpr c ⟨rhs[1]⟩
+    return (← `(pure (Charter.Word.widen $lv)), #[← decl sv])
+  else if k == ``narrowR then
+    let (lv, sv) ← transExpr c ⟨rhs[1]⟩
+    let e : Ident := ⟨rhs[2]⟩
+    let bits ← match ← elabSolType c ty with
+      | .uint128 => pure 128
+      | .uint120 => pure 120
+      | _ => throwErrorAt ty "contract: narrow gives a uint128 or a uint120"
+    let maxLit := Syntax.mkNumLit (toString (2 ^ bits - 1))
+    return (← `(Charter.Contract.narrow (α := $ty) $lv $(c.err e)),
+      #[← `(Charter.Sol.Stmt.requireErr
+            (Charter.Sol.Expr.binOp .le $sv (Charter.Sol.Expr.lit $maxLit)) $(strLit e)),
+        ← decl (← `(Charter.Sol.Expr.cast $sty $sv))])
   else if k == ``fnR then
     let fn : Ident := ⟨rhs[0]⟩
     let parts ← (exprArgs rhs[2]).mapM (transExpr c)

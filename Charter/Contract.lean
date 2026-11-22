@@ -27,6 +27,50 @@ structure Bytes32 where
   val : Fin (2 ^ 256)
   deriving DecidableEq, Repr
 
+/-- A 128-bit unsigned word. Two of them share one storage slot. -/
+structure UInt128 where
+  val : Fin (2 ^ 128)
+  deriving DecidableEq, Repr
+
+/-- A 120-bit unsigned word. -/
+structure UInt120 where
+  val : Fin (2 ^ 120)
+  deriving DecidableEq, Repr
+
+/-- A word narrower than 256 bits: its bound, and the value of a number below the bound. -/
+class Word (α : Type) where
+  bits : Nat
+  toNat : α → Nat
+  ofNat? : Nat → Option α
+  toNat_lt : ∀ a, toNat a < 2 ^ bits
+  bits_le : bits ≤ 256
+
+instance : Word UInt128 where
+  bits := 128
+  toNat x := x.val.val
+  ofNat? n := if h : n < 2 ^ 128 then some ⟨⟨n, h⟩⟩ else none
+  toNat_lt x := x.val.isLt
+  bits_le := by decide
+
+instance : Word UInt120 where
+  bits := 120
+  toNat x := x.val.val
+  ofNat? n := if h : n < 2 ^ 120 then some ⟨⟨n, h⟩⟩ else none
+  toNat_lt x := x.val.isLt
+  bits_le := by decide
+
+/-- The 256-bit word of a narrower word: the same number. -/
+def Word.widen [Word α] (a : α) : UInt256 :=
+  ⟨⟨Word.toNat a, Nat.lt_of_lt_of_le (Word.toNat_lt a)
+    (Nat.pow_le_pow_right (by decide) Word.bits_le)⟩⟩
+
+instance : OfNat UInt128 n := ⟨⟨n % 2 ^ 128, Nat.mod_lt _ (Nat.two_pow_pos 128)⟩⟩
+instance : OfNat UInt120 n := ⟨⟨n % 2 ^ 120, Nat.mod_lt _ (Nat.two_pow_pos 120)⟩⟩
+instance : LT UInt128 := ⟨fun a b => a.val < b.val⟩
+instance : LE UInt128 := ⟨fun a b => a.val ≤ b.val⟩
+instance (a b : UInt128) : Decidable (a < b) := inferInstanceAs (Decidable (a.val < b.val))
+instance (a b : UInt128) : Decidable (a ≤ b) := inferInstanceAs (Decidable (a.val ≤ b.val))
+
 /-- A word literal: `n mod 2^256`. -/
 instance : OfNat UInt256 n := ⟨⟨n % 2 ^ 256, Nat.mod_lt _ (Nat.two_pow_pos 256)⟩⟩
 
@@ -85,6 +129,16 @@ instance : AbiType Address where
   solidityName := "address"
   encode x := wordBytes x.val.val
   decode b := (wordValue b).bind fun n => if h : n < 2 ^ 160 then some ⟨⟨n, h⟩⟩ else none
+
+instance : AbiType UInt128 where
+  solidityName := "uint128"
+  encode x := wordBytes x.val.val
+  decode b := (wordValue b).bind Word.ofNat?
+
+instance : AbiType UInt120 where
+  solidityName := "uint120"
+  encode x := wordBytes x.val.val
+  decode b := (wordValue b).bind Word.ofNat?
 
 /-! ## The monad -/
 
@@ -216,6 +270,13 @@ def decode [AbiType α] (b : ByteArray) (e : ε) : Contract σ ε α :=
     | some a => .ok a s []
     | none => .revert e
 
+/-- The narrower word of a 256-bit word; revert with `e` when the number does not fit. -/
+def narrow [Word α] (x : UInt256) (e : ε) : Contract σ ε α :=
+  fun _ s =>
+    match Word.ofNat? x.val.val with
+    | some a => .ok a s []
+    | none => .revert e
+
 /-! ### Construct lemmas -/
 
 theorem require_ok (e : ε) (env : Env) (s : σ) :
@@ -259,6 +320,7 @@ end Contract
 inductive Construct where
   | getField | setField | mapRead | mapWrite | require | emit | tokenCall | extCall | forBounded
   | caller | selfAddress | revert | addChecked | subChecked | mulChecked | divChecked | decode
+  | widen | narrow
   deriving DecidableEq, Repr
 
 /-- The Solidity text of each construct, with `$`-named holes that the emitter fills. -/
@@ -280,5 +342,7 @@ def Construct.toSolidity : Construct → String
   | .mulChecked => "if ($a != 0 && $b > type(uint256).max / $a) revert $Error(); unchecked { $x = $a * $b; }"
   | .divChecked => "if ($b == 0) revert $Error(); unchecked { $x = $a / $b; }"
   | .decode => "$x = abi.decode($data, ($Type));"
+  | .widen => "$x = $a;"
+  | .narrow => "if ($a > type($Type).max) revert $Error(); $x = $Type($a);"
 
 end Charter

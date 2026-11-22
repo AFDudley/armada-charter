@@ -11,13 +11,18 @@ namespace Demo
 structure Note where
   npk : Bytes32
   token : Address
-  value : UInt256
+  value : UInt120
+
+structure Ratio where
+  num : UInt128
+  den : UInt128
 
 structure Storage where
   count : UInt256
   roots : Mapping UInt256 (Mapping Bytes32 Bool)
   fees : Mapping Address UInt256
   notes : Mapping Bytes32 Note
+  ratio : Ratio
 
 inductive Error where
   | bad | overflow | hasherFailed | tokenRejected | tooMany
@@ -55,6 +60,16 @@ contract DemoSol storage Storage errors Error
     }
     emit Counted(c1)
   }
+  function setRatio (num : UInt128) (den : UInt128) {
+    write ratio make Ratio(num, den)
+  }
+  function note (npk : Bytes32) (token : Address) (amount : UInt256) {
+    let r : Ratio ← read ratio
+    let num : UInt256 ← widen r.num
+    let scaled : UInt256 ← mulChecked amount num overflow
+    let v : UInt120 ← narrow scaled tooMany
+    writeAt notes [npk] := make Note(npk, token, v)
+  }
 
 example : Type := DemoSol.Immutables
 example : DemoSol.Immutables → Bytes32 → Bytes32 → Contract Demo.Storage Demo.Error Bytes32 :=
@@ -62,4 +77,6 @@ example : DemoSol.Immutables → Bytes32 → Bytes32 → Contract Demo.Storage D
 example : DemoSol.Immutables → Address → UInt256 → List Bytes32 →
     Contract Demo.Storage Demo.Error Unit :=
   DemoSol.bump
+example : DemoSol.Immutables → UInt128 → UInt128 → Contract Demo.Storage Demo.Error Unit :=
+  DemoSol.setRatio
 example : Charter.Sol.Contract := DemoSol.sol
