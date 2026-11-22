@@ -9,3 +9,9 @@ package charter
 
 @[default_target]
 lean_lib Charter
+
+-- The oracle entrypoint (Tools/Decls.lean): reports whether named declarations exist and
+-- whether they use `sorry`.
+lean_exe decls where
+  root := `Tools.Decls
+  supportInterpreter := true
