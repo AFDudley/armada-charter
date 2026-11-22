@@ -23,6 +23,8 @@ inductive SolType where
   | mapping (key value : SolType)
   /-- `T[n]`. -/
   | array (elem : SolType) (n : Nat)
+  /-- `T[]`. -/
+  | dynArray (elem : SolType)
   /-- A struct of this contract, by name. -/
   | named (name : String)
   deriving Repr, BEq, Inhabited
@@ -128,7 +130,7 @@ structure Function where
   name : String
   vis : Visibility
   params : List Param
-  returns : Option SolType := none
+  result : Option SolType := none
   body : List Stmt
   deriving Repr
 
@@ -164,11 +166,12 @@ def SolType.print : SolType → String
   | .bytes => "bytes"
   | .mapping k v => s!"mapping({k.print} => {v.print})"
   | .array e n => s!"{e.print}[{n}]"
+  | .dynArray e => s!"{e.print}[]"
   | .named n => n
 
 /-- Whether a value of the type needs a data location (`memory`) as a local or a parameter. -/
 def SolType.isReference : SolType → Bool
-  | .bytes | .array .. | .named _ => true
+  | .bytes | .array .. | .dynArray _ | .named _ => true
   | _ => false
 
 /-- The type with its data location, for a local or a parameter. -/
@@ -220,7 +223,7 @@ def Param.print (p : Param) : String := s!"{p.ty.printLocal} {p.name}"
 
 def Function.print (f : Function) : String :=
   let vis := if f.vis == .external then "external" else "internal"
-  let ret := match f.returns with
+  let ret := match f.result with
     | some t => s!" returns ({t.printLocal})"
     | none => ""
   s!"    function {f.name}({", ".intercalate (f.params.map Param.print)}) {vis}{ret} \{\n"

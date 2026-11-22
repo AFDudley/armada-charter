@@ -1,0 +1,65 @@
+/-
+  A test of the `contract` command (Charter/Command.lean): one contract that uses every statement
+  form. The module builds only when the command accepts each form, and the examples at the end fail
+  when a generated definition has a different type. The Solidity text is `DemoSol.sol.print`.
+-/
+import Charter
+open Charter
+
+namespace Demo
+
+structure Note where
+  npk : Bytes32
+  token : Address
+  value : UInt256
+
+structure Storage where
+  count : UInt256
+  roots : Mapping UInt256 (Mapping Bytes32 Bool)
+  fees : Mapping Address UInt256
+  notes : Mapping Bytes32 Note
+
+inductive Error where
+  | bad | overflow | hasherFailed | tokenRejected | tooMany
+
+end Demo
+
+open Demo in
+contract DemoSol storage Storage errors Error
+  immutable admin : Address
+  immutable hasher : Address
+  immutable maxN : Nat
+  event Counted (c : UInt256)
+  internal function hash2 (a : Bytes32) (b : Bytes32) : Bytes32 {
+    let out : ByteArray ← call hasher encode(a, b) hasherFailed
+    let h : Bytes32 ← decode out hasherFailed
+    return h
+  }
+  function bump (token : Address) (amount : UInt256) (leaves : List Bytes32) {
+    let sender : Address ← caller
+    require (sender == admin) bad
+    let c : UInt256 ← read count
+    let c1 : UInt256 ← addChecked c 1 overflow
+    write count c1
+    let fee : UInt256 ← readAt fees [token]
+    let fee1 : UInt256 ← addChecked fee amount overflow
+    writeAt fees [token] := fee1
+    let me : Address ← selfAddress
+    transferFrom token sender me amount tokenRejected
+    for leaf : Bytes32 in leaves bound maxN tooMany {
+      let h : Bytes32 ← hash2(leaf, leaf)
+      writeAt roots [c1] [h] := true
+    }
+    if (c1 > 10) {
+      revert bad
+    }
+    emit Counted(c1)
+  }
+
+example : Type := DemoSol.Immutables
+example : DemoSol.Immutables → Bytes32 → Bytes32 → Contract Demo.Storage Demo.Error Bytes32 :=
+  DemoSol.hash2
+example : DemoSol.Immutables → Address → UInt256 → List Bytes32 →
+    Contract Demo.Storage Demo.Error Unit :=
+  DemoSol.bump
+example : Charter.Sol.Contract := DemoSol.sol

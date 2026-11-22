@@ -27,6 +27,15 @@ structure Bytes32 where
   val : Fin (2 ^ 256)
   deriving DecidableEq, Repr
 
+/-- A word literal: `n mod 2^256`. -/
+instance : OfNat UInt256 n := ⟨⟨n % 2 ^ 256, Nat.mod_lt _ (Nat.two_pow_pos 256)⟩⟩
+
+/-- Words compare as numbers. -/
+instance : LT UInt256 := ⟨fun a b => a.val < b.val⟩
+instance : LE UInt256 := ⟨fun a b => a.val ≤ b.val⟩
+instance (a b : UInt256) : Decidable (a < b) := inferInstanceAs (Decidable (a.val < b.val))
+instance (a b : UInt256) : Decidable (a ≤ b) := inferInstanceAs (Decidable (a.val ≤ b.val))
+
 /-! ## Storage types -/
 
 /-- A Solidity `mapping`: a total function, where an unwritten key reads the default value. -/

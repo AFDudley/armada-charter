@@ -6,3 +6,4 @@
 import Charter.Basic
 import Charter.Contract
 import Charter.Sol
+import Charter.Command

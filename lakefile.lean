@@ -10,6 +10,10 @@ package charter
 @[default_target]
 lean_lib Charter
 
+-- The tests of the DSL's commands; `lake build` builds them with the library.
+@[default_target]
+lean_lib CharterTest
+
 -- The oracle entrypoint (Tools/Decls.lean): reports whether named declarations exist and
 -- whether they use `sorry`.
 lean_exe decls where
