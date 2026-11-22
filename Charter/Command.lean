@@ -39,6 +39,9 @@ syntax:50 charter_expr:51 " > " charter_expr:51 : charter_expr
 syntax:50 charter_expr:51 " >= " charter_expr:51 : charter_expr
 syntax:35 charter_expr:36 " && " charter_expr:35 : charter_expr
 syntax:30 charter_expr:31 " || " charter_expr:30 : charter_expr
+syntax:70 charter_expr:71 " % " charter_expr:71 : charter_expr
+syntax:max (name := toWordE) &"toWord" "(" charter_expr ")" : charter_expr
+syntax:max (name := arrayE) &"array" "(" charter_expr,* ")" : charter_expr
 syntax:max (name := encodeE) &"encode" "(" charter_expr,* ")" : charter_expr
 syntax:max (name := makeE) &"make" ident "(" charter_expr,* ")" : charter_expr
 syntax:max (name := addrWordE) &"addressWord" "(" charter_expr ")" : charter_expr
@@ -63,6 +66,8 @@ syntax (name := widenR) &"widen" charter_expr:max : charter_rhs
 syntax (name := narrowR) &"narrow" charter_expr:max ident : charter_rhs
 syntax (name := fnR) ident "(" charter_expr,* ")" : charter_rhs
 syntax (name := libR) &"libcall" ident ident "(" charter_expr,* ")" ident : charter_rhs
+syntax (name := keccakR) &"keccak" charter_expr:max : charter_rhs
+syntax (name := packR) &"pack" "(" charter_expr,* ";" ident,* ")" : charter_rhs
 
 declare_syntax_cat charter_stmt (behavior := both)
 syntax "let " ident " : " term:max " ← " charter_rhs : charter_stmt
@@ -88,6 +93,9 @@ syntax (name := eventD) &"event" ident charter_binder* : charter_decl
 syntax (name := fnD) (&"internal")? &"function" ident charter_binder* (" : " term:max)?
   " {" charter_stmt* "}" : charter_decl
 syntax (name := libD) &"library" ident ident "(" ident " : " term ")" " : " term:max : charter_decl
+syntax (name := usesD) &"uses" str : charter_decl
+syntax (name := externalD) &"external" ident : charter_decl
+syntax (name := ctorD) &"constructor" charter_binder* " {" charter_stmt* "}" : charter_decl
 
 /-- `contract C storage S errors E decls`. -/
 syntax (name := contractCmd) "contract " ident &"storage" ident &"errors" ident charter_decl* :
@@ -96,19 +104,22 @@ syntax (name := contractCmd) "contract " ident &"storage" ident &"errors" ident 
 /-! ## Solidity types from Lean types -/
 
 /-- The structures that the contract's types name, in the order the command first meets them,
-with their Solidity fields. -/
+with their Solidity fields. A type that an imported file declares (`external`) is in the table
+with no fields before the command reads any type, so the command does not declare it again. -/
 abbrev StructTable := Array (Name × Array (String × Sol.SolType))
 
 /-- The Solidity type of a Lean type. A structure that is not a library type becomes a Solidity
-struct of the same name, and its fields go into the table. -/
+struct of the same name, and its fields go into the table. An enum (an inductive type whose
+constructors have no fields) must be external. -/
 partial def solType (structs : IO.Ref StructTable) (ty : Expr) : MetaM Sol.SolType := do
   let ty ← whnfR (← instantiateMVars ty)
   let fn := ty.getAppFn
   let args := ty.getAppArgs
   match fn.constName? with
-  | some ``Charter.UInt256 => return .uint256
-  | some ``Charter.UInt128 => return .uint128
-  | some ``Charter.UInt120 => return .uint120
+  | some ``Charter.UIntN =>
+    let some n ← evalNat args[0]! |>.run
+      | throwError "contract: the width of a UIntN must be a literal: {args[0]!}"
+    return if n == 256 then .uint256 else .uint n
   | some ``Charter.Bytes32 => return .bytes32
   | some ``Charter.Address => return .address
   | some ``Bool => return .bool
@@ -121,14 +132,15 @@ partial def solType (structs : IO.Ref StructTable) (ty : Expr) : MetaM Sol.SolTy
       | throwError "contract: the length of a FixedArray must be a literal: {args[0]!}"
     return .array (← solType structs args[1]!) n
   | some name =>
+    if (← structs.get).any (·.1 == name) then
+      return .named name.getString!
     if isStructure (← getEnv) name then
-      unless (← structs.get).any (·.1 == name) do
-        structs.modify (·.push (name, #[]))
-        let fields ← structFields structs name
-        structs.modify fun t => t.map fun (n, fs) => if n == name then (n, fields) else (n, fs)
+      structs.modify (·.push (name, #[]))
+      let fields ← structFields structs name
+      structs.modify fun t => t.map fun (n, fs) => if n == name then (n, fields) else (n, fs)
       return .named name.getString!
     else
-      throwError "contract: no Solidity type for the Lean type {ty}"
+      throwError "contract: no Solidity type for the Lean type {ty}; an enum must be `external`"
   | none => throwError "contract: no Solidity type for the Lean type {ty}"
 where
   /-- The Solidity fields of a structure. -/
@@ -143,9 +155,7 @@ where
 
 partial def quoteType : Sol.SolType → TermElabM Term
   | .uint256 => `(Charter.Sol.SolType.uint256)
-  | .uint128 => `(Charter.Sol.SolType.uint128)
-  | .uint120 => `(Charter.Sol.SolType.uint120)
-  | .uint160 => `(Charter.Sol.SolType.uint160)
+  | .uint bits => `(Charter.Sol.SolType.uint $(Syntax.mkNumLit (toString bits)))
   | .address => `(Charter.Sol.SolType.address)
   | .bool => `(Charter.Sol.SolType.bool)
   | .bytes32 => `(Charter.Sol.SolType.bytes32)
@@ -169,6 +179,7 @@ structure Ctx where
   errors : Name
   immutables : Array Name
   structs : IO.Ref StructTable
+  externals : Array Name
 
 /-- The Lean name of an error constructor. -/
 def Ctx.err (c : Ctx) (e : Ident) : Ident := mkIdent (c.errors ++ e.getId)
@@ -196,6 +207,13 @@ def foldSteps (steps : Array Step) : TermElabM Term := do
     | none => `($act >>= fun _ => $acc)
     | some (x, t) => `($act >>= fun ($x : $t) => $acc)
 
+/-- A word form such as `value (e)` also parses as a call of a function named `value`; the
+parser then gives both as a `choice` node. The word form is the meaning. -/
+def unchoice (s : Syntax) : Syntax :=
+  if s.getKind == choiceKind then
+    (s.getArgs.find? fun a => a.getKind != ``fnR && a.getKind != ``callS).getD s[0]
+  else s
+
 /-- The arguments of a separated list. -/
 def exprArgs (stx : Syntax) : Array (TSyntax `charter_expr) :=
   stx.getSepArgs.map (⟨·⟩)
@@ -211,7 +229,14 @@ partial def transExpr (c : Ctx) (stx : TSyntax `charter_expr) : TermElabM (Term 
     let (l, s) ← transExpr c ⟨stx.raw[2]⟩
     return (← `(Charter.ToBytes32.toBytes32 $l),
       ← `(Charter.Sol.Expr.cast .bytes32
-          (Charter.Sol.Expr.cast .uint256 (Charter.Sol.Expr.cast .uint160 $s))))
+          (Charter.Sol.Expr.cast .uint256 (Charter.Sol.Expr.cast (.uint 160) $s))))
+  if stx.raw.getKind == ``toWordE then
+    let (l, s) ← transExpr c ⟨stx.raw[2]⟩
+    return (← `(Charter.Bytes32.toWord $l), ← `(Charter.Sol.Expr.cast .uint256 $s))
+  if stx.raw.getKind == ``arrayE then
+    let parts ← (exprArgs stx.raw[2]).mapM (transExpr c)
+    return (← `(Charter.Static.mk [$(parts.map (·.1)),*]),
+      ← `(Charter.Sol.Expr.arrayLit $(← quoteList (parts.map (·.2)))))
   if stx.raw.getKind == ``uintWordE then
     let (l, s) ← transExpr c ⟨stx.raw[2]⟩
     return (← `(Charter.ToBytes32.toBytes32 $l),
@@ -239,6 +264,7 @@ partial def transExpr (c : Ctx) (stx : TSyntax `charter_expr) : TermElabM (Term 
   | `(charter_expr| $a >= $b) => binary a b (fun x y => `(decide ($y ≤ $x))) ``Charter.Sol.BinOp.ge
   | `(charter_expr| $a && $b) => binary a b (fun x y => `($x && $y)) ``Charter.Sol.BinOp.and
   | `(charter_expr| $a || $b) => binary a b (fun x y => `($x || $y)) ``Charter.Sol.BinOp.or
+  | `(charter_expr| $a % $b) => binary a b (fun x y => `($x % $y)) ``Charter.Sol.BinOp.mod
   | _ => throwErrorAt stx "contract: not an expression form of the contract surface"
 where
   binary (a b : TSyntax `charter_expr) (lean : Term → Term → TermElabM Term) (op : Name) :
@@ -266,11 +292,12 @@ def arith (c : Ctx) (rhs : Syntax) : TermElabM ((Term × Term) × (Term × Term)
   return (← transExpr c ⟨rhs[1]⟩, ← transExpr c ⟨rhs[2]⟩, ⟨rhs[3]⟩)
 
 /-- The right-hand side of `let x : T ← rhs`: its Lean term and its `Sol.Stmt` terms. -/
-def transRhs (c : Ctx) (x : Ident) (ty : Term) (rhs : Syntax) :
+def transRhs (c : Ctx) (x : Ident) (ty : Term) (rhs₀ : Syntax) :
     TermElabM (Term × Array Term) := do
   let sty ← quoteType (← elabSolType c ty)
   let decl (v : Term) : TermElabM Term := `(Charter.Sol.Stmt.decl $sty $(strLit x) $v)
   let xs : Term ← `(Charter.Sol.Expr.ident $(strLit x))
+  let rhs := unchoice rhs₀
   let k := rhs.getKind
   if k == ``readR then
     let f : Ident := ⟨rhs[1]⟩
@@ -333,9 +360,8 @@ def transRhs (c : Ctx) (x : Ident) (ty : Term) (rhs : Syntax) :
     let (lv, sv) ← transExpr c ⟨rhs[1]⟩
     let e : Ident := ⟨rhs[2]⟩
     let bits ← match ← elabSolType c ty with
-      | .uint128 => pure 128
-      | .uint120 => pure 120
-      | _ => throwErrorAt ty "contract: narrow gives a uint128 or a uint120"
+      | .uint bits => pure bits
+      | _ => throwErrorAt ty "contract: narrow gives a word narrower than 256 bits"
     let maxLit := Syntax.mkNumLit (toString (2 ^ bits - 1))
     return (← `(Charter.Contract.narrow (α := $ty) $lv $(c.err e)),
       #[← `(Charter.Sol.Stmt.requireErr
@@ -352,8 +378,39 @@ def transRhs (c : Ctx) (x : Ident) (ty : Term) (rhs : Syntax) :
     let key := Syntax.mkStrLit s!"{lib.getId}.{fn.getId}"
     return (← `(Charter.Contract.libCall $key $data $(c.err e) >>= fun out =>
         Charter.Contract.decode (α := $ty) out $(c.err e)),
-      #[← decl (← `(Charter.Sol.Expr.call $key
-          [Charter.Sol.Expr.arrayLit $(← quoteList (parts.map (·.2)))]))])
+      #[← decl (← `(Charter.Sol.Expr.call $key $(← quoteList (parts.map (·.2)))))])
+  else if k == ``keccakR then
+    let (ld, sd) ← transExpr c ⟨rhs[1]⟩
+    return (← `(Charter.Contract.keccak $ld),
+      #[← decl (← `(Charter.Sol.Expr.call "keccak256" [$sd]))])
+  else if k == ``packR then
+    -- pack(s₁, …; a₁, …): the words of the scalars, then of each array's elements
+    let scalars ← (exprArgs rhs[2]).mapM (transExpr c)
+    let arrays : Array Ident := rhs[4].getSepArgs.map (⟨·⟩)
+    let head ← `(([$(← scalars.mapM fun (l, _) => `(Charter.AsWord.asWord $l)),*] : List Charter.UInt256))
+    let lean ← arrays.foldlM (fun acc a => `($acc ++ List.map Charter.AsWord.asWord $(c.ident a))) head
+    let lenOf (a : Ident) : TermElabM Term :=
+      `(Charter.Sol.Expr.ident $(Syntax.mkStrLit s!"{a.getId}.length"))
+    let k := Syntax.mkNumLit (toString scalars.size)
+    let len ← arrays.foldlM (fun acc a => do `(Charter.Sol.Expr.binOp .add $acc $(← lenOf a)))
+      (← `(Charter.Sol.Expr.lit $k))
+    let mut sol : Array Term := #[← decl (← `(Charter.Sol.Expr.newArray .uint256 $len))]
+    for h : i in [0:scalars.size] do
+      let s := scalars[i].2
+      sol := sol.push (← `(Charter.Sol.Stmt.assign
+        (Charter.Sol.Expr.index $xs (Charter.Sol.Expr.lit $(Syntax.mkNumLit (toString i))))
+        (Charter.Sol.Expr.cast .uint256 $s)))
+    let mut off ← `(Charter.Sol.Expr.lit $k)
+    for h : j in [0:arrays.size] do
+      let a := arrays[j]
+      let idx := Syntax.mkStrLit s!"{x.getId}Index{j}"
+      sol := sol.push (← `(Charter.Sol.Stmt.forLoop $idx $(← lenOf a)
+        [Charter.Sol.Stmt.assign
+          (Charter.Sol.Expr.index $xs (Charter.Sol.Expr.binOp .add $off (Charter.Sol.Expr.ident $idx)))
+          (Charter.Sol.Expr.cast .uint256
+            (Charter.Sol.Expr.index (Charter.Sol.Expr.ident $(strLit a)) (Charter.Sol.Expr.ident $idx)))]))
+      off ← `(Charter.Sol.Expr.binOp .add $off $(← lenOf a))
+    return (← `(pure $lean), sol)
   else if k == ``fnR then
     let fn : Ident := ⟨rhs[0]⟩
     let parts ← (exprArgs rhs[2]).mapM (transExpr c)
@@ -368,7 +425,7 @@ mutual
 /-- One statement: its `do` elements and its `Sol.Stmt` terms. -/
 partial def transStmt (c : Ctx) (stx : TSyntax `charter_stmt) :
     TermElabM (Array Step × Array Term) := do
-  let s := stx.raw
+  let s := unchoice stx.raw
   let k := s.getKind
   if k == ``writeS then
     let f : Ident := ⟨s[1]⟩
@@ -500,11 +557,21 @@ def elabContract : CommandElab := fun stx => do
   let fieldText := String.join (imms.toList.map fun (x, ty) =>
     s!"  {x.getId} : {ty.raw.reprint.getD (toString ty.raw)}\n")
   elabCommandText s!"structure {ns ++ `Immutables} where\n{fieldText}"
-  let structs ← IO.mkRef (#[] : StructTable)
-  let ctx : Ctx := { cname := ns, storage, errors, immutables := imms.map (·.1.getId), structs }
+  -- The types that an imported file declares: in the table before any type is read.
+  let externals ← decls.filterMapM fun d =>
+    if d.getKind == ``externalD then
+      return some (← liftCoreM <| realizeGlobalConstNoOverload (⟨d[1]⟩ : Ident))
+    else return none
+  let structs ← IO.mkRef (externals.map fun n => (n, (#[] : Array (String × Sol.SolType))))
+  let ctx : Ctx := { cname := ns, storage, errors, immutables := imms.map (·.1.getId), structs,
+                     externals }
+  let imports : Array String := decls.filterMap fun d =>
+    if d.getKind == ``usesD then d[1].isStrLit? else none
   let mut solFns : Array Term := #[]
   let mut solEvents : Array Term := #[]
   let mut solLibs : Array Term := #[]
+  let mut ctorParamsExtra : Array Term := #[]
+  let mut ctorBodyExtra : Array Term := #[]
   for d in decls do
     if d.getKind == ``eventD then
       let ev : Ident := ⟨d[1]⟩
@@ -513,6 +580,19 @@ def elabContract : CommandElab := fun stx => do
       let paramList ← liftTermElabM <| quoteList params
       solEvents := solEvents.push (← liftTermElabM
         `(({ name := $(strLit ev), params := $paramList } : Charter.Sol.EventDecl)))
+    else if d.getKind == ``ctorD then
+      -- constructor binders { body }: the program `C.init` and the Solidity constructor body
+      let bs := binders d[1].getArgs
+      let body : Array (TSyntax `charter_stmt) := d[3].getArgs.map (⟨·⟩)
+      let (leanBody, solBody) ← liftTermElabM <| transBlock ctx body
+      let bodyTerm ← liftTermElabM <| foldSteps leanBody
+      let leanBinders ← bs.mapM fun (x, ty) => `(Lean.Parser.Term.bracketedBinderF| ($x : $ty))
+      let immTy := mkIdent (ns ++ `Immutables)
+      elabCommand (← `(def $(mkIdent (ns ++ `init)) ($(mkIdent `im) : $immTy) $leanBinders* :
+          Charter.Contract $(mkIdent storage) $(mkIdent errors) Unit := $bodyTerm))
+      ctorParamsExtra := ctorParamsExtra ++ (← liftTermElabM <| bs.mapM fun (x, ty) => do
+        quoteParam x.getId.toString (← elabSolType ctx ty))
+      ctorBodyExtra := ctorBodyExtra ++ solBody
     else if d.getKind == ``libD then
       -- library L fn (input : T) : R
       let lib : Ident := ⟨d[1]⟩
@@ -563,28 +643,31 @@ def elabContract : CommandElab := fun stx => do
       `(({ name := $(strLit x), ty := $sty, immutable := true } : Charter.Sol.StateVar))
     let ctorParams ← imms.mapM fun (x, ty) => do
       quoteParam (x.getId.toString ++ "_") (← elabSolType ctx ty)
-    let ctorBody ← imms.mapM fun (x, _) =>
+    let ctorAssigns ← imms.mapM fun (x, _) =>
       `(Charter.Sol.Stmt.assign (Charter.Sol.Expr.ident $(strLit x))
         (Charter.Sol.Expr.ident $(Syntax.mkStrLit (x.getId.toString ++ "_"))))
     let some (.inductInfo ind) := env.find? errors
       | throwError "contract: {errors} is not an inductive type"
     let errDecls ← ind.ctors.toArray.mapM fun ctor =>
       `(({ name := $(Syntax.mkStrLit ctor.getString!) } : Charter.Sol.ErrorDecl))
-    let structDecls ← (← structs.get).mapM fun (n, fs) => do
-      let fields ← fs.mapM fun (f, t) => quoteParam f t
-      `(({ name := $(Syntax.mkStrLit n.getString!), fields := $(← quoteList fields) } :
-          Charter.Sol.StructDecl))
+    let structDecls ← ((← structs.get).filter fun (n, _) => !externals.contains n).mapM
+      fun (n, fs) => do
+        let fields ← fs.mapM fun (f, t) => quoteParam f t
+        `(({ name := $(Syntax.mkStrLit n.getString!), fields := $(← quoteList fields) } :
+            Charter.Sol.StructDecl))
     let iface ← `(({ name := "IERC20", functions := [("transferFrom", [{ name := "from", ty := .address }, { name := "to", ty := .address }, { name := "amount", ty := .uint256 }])] } : Charter.Sol.InterfaceDecl))
     let nameLit := Syntax.mkStrLit ns.getString!
     let errList ← quoteList errDecls
     let eventList ← quoteList solEvents
     let structList ← quoteList structDecls
     let varList ← quoteList (storageVars ++ immVars)
-    let ctorParamList ← quoteList ctorParams
-    let ctorBodyList ← quoteList ctorBody
+    let ctorParamList ← quoteList (ctorParams ++ ctorParamsExtra)
+    let ctorBodyList ← quoteList (ctorAssigns ++ ctorBodyExtra)
+    let importList ← quoteList (imports.map fun i => (Syntax.mkStrLit i : Term))
     let fnList ← quoteList solFns
     `(({ name := $nameLit
          license := "UNLICENSED"
+         imports := $importList
          interfaces := [$iface]
          libraries := $(← quoteList solLibs)
          errors := $errList

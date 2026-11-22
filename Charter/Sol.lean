@@ -13,9 +13,8 @@ namespace Charter.Sol
 /-- A Solidity type. -/
 inductive SolType where
   | uint256
-  | uint128
-  | uint120
-  | uint160
+  /-- `uintN` for a width other than 256. -/
+  | uint (bits : Nat)
   | address
   | bool
   | bytes32
@@ -65,6 +64,8 @@ inductive Expr where
   | cast (ty : SolType) (e : Expr)
   /-- `[a, b]`: a fixed-size array value. -/
   | arrayLit (elems : List Expr)
+  /-- `new T[](n)`: a memory array of `n` elements. -/
+  | newArray (elem : SolType) (n : Expr)
   deriving Repr, Inhabited
 
 /-- A statement. -/
@@ -159,6 +160,7 @@ structure LibraryDecl where
 structure Contract where
   name : String
   license : String
+  imports : List String := []
   interfaces : List InterfaceDecl := []
   libraries : List LibraryDecl := []
   errors : List ErrorDecl := []
@@ -174,9 +176,7 @@ structure Contract where
 
 def SolType.print : SolType → String
   | .uint256 => "uint256"
-  | .uint128 => "uint128"
-  | .uint120 => "uint120"
-  | .uint160 => "uint160"
+  | .uint bits => s!"uint{bits}"
   | .address => "address"
   | .bool => "bool"
   | .bytes32 => "bytes32"
@@ -217,6 +217,7 @@ partial def Expr.print : Expr → String
   | .structLit n args => s!"{n}({", ".intercalate (args.map Expr.print)})"
   | .cast t e => s!"{t.print}({e.print})"
   | .arrayLit es => s!"[{", ".intercalate (es.map Expr.print)}]"
+  | .newArray t n => s!"new {t.print}[]({n.print})"
 
 partial def Stmt.print (ind : String) : Stmt → String
   | .decl t n v => s!"{ind}{t.printLocal} {n} = {v.print};\n"
@@ -254,6 +255,8 @@ def StateVar.print (v : StateVar) : String :=
 
 /-- The source text of the contract file. -/
 def Contract.print (c : Contract) : String :=
+  let imports := String.join (c.imports.map fun i => s!"import \"{i}\";\n")
+    ++ (if c.imports.isEmpty then "" else "\n")
   let ifaces := String.join (c.interfaces.map fun i =>
     s!"interface {i.name} \{\n" ++ String.join (i.functions.map fun (fn, ps) =>
       s!"    function {fn}({", ".intercalate (ps.map Param.print)}) external returns (bool);\n")
@@ -271,7 +274,7 @@ def Contract.print (c : Contract) : String :=
   let ctor := s!"    constructor({", ".intercalate (c.ctorParams.map Param.print)}) \{\n"
     ++ String.join (c.ctorBody.map (Stmt.print "        ")) ++ "    }\n"
   let fns := String.join (c.functions.map fun f => "\n" ++ f.print)
-  s!"// SPDX-License-Identifier: {c.license}\npragma solidity 0.8.31;\n\n{ifaces}{libs}"
+  s!"// SPDX-License-Identifier: {c.license}\npragma solidity 0.8.31;\n\n{imports}{ifaces}{libs}"
     ++ s!"contract {c.name} \{\n{errors}{events}{structs}{vars}\n{ctor}{fns}}\n"
 
 end Charter.Sol

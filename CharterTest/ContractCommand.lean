@@ -17,12 +17,23 @@ structure Ratio where
   num : UInt128
   den : UInt128
 
+/-- A struct that `CharterTest/Ext.sol` declares. -/
+structure Point where
+  x : UInt256
+  y : UInt256
+
+/-- An enum that `CharterTest/Ext.sol` declares. -/
+inductive Kind where
+  | a | b
+
 structure Storage where
   count : UInt256
   roots : Mapping UInt256 (Mapping Bytes32 Bool)
   fees : Mapping Address UInt256
   notes : Mapping Bytes32 Note
   ratio : Ratio
+  points : Mapping UInt256 Point
+  kind : Kind
 
 inductive Error where
   | bad | overflow | hasherFailed | tokenRejected | tooMany
@@ -31,24 +42,37 @@ end Demo
 
 open Demo in
 contract DemoSol storage Storage errors Error
+  uses "./Ext.sol"
+  external Point
+  external Kind
   immutable admin : Address
   immutable hasher : Address
   immutable maxN : Nat
   event Counted (c : UInt256)
   library PoseidonT3 poseidon (input : FixedArray 2 Bytes32) : Bytes32
   internal function poseidon2 (a : Bytes32) (b : Bytes32) : Bytes32 {
-    let h : Bytes32 ← libcall PoseidonT3 poseidon(a, b) hasherFailed
+    let h : Bytes32 ← libcall PoseidonT3 poseidon(array(a, b)) hasherFailed
     return h
   }
   library PoseidonT4 poseidon (input : FixedArray 3 Bytes32) : Bytes32
   internal function commitment (npk : Bytes32) (token : Address) (value : UInt120) : Bytes32 {
-    let c : Bytes32 ← libcall PoseidonT4 poseidon(npk, addressWord(token), uintWord(value)) hasherFailed
+    let c : Bytes32 ← libcall PoseidonT4 poseidon(array(npk, addressWord(token), uintWord(value))) hasherFailed
     return c
   }
   internal function hash2 (a : Bytes32) (b : Bytes32) : Bytes32 {
     let out : ByteArray ← call hasher encode(a, b) hasherFailed
     let h : Bytes32 ← decode out hasherFailed
     return h
+  }
+  function digest (r : Bytes32) (xs : List Bytes32) {
+    let h : Bytes32 ← keccak encode(r)
+    let m : UInt256 ← value (toWord(h) % 21888242871839275222246405745257275088548364400416034343698204186575808495617)
+    let words : (List UInt256) ← pack(r, m; xs)
+    let p : Point ← readAt points [m]
+    emit Counted(p.x)
+  }
+  constructor (origin : Point) {
+    writeAt points [0] := origin
   }
   function bump (token : Address) (amount : UInt256) (leaves : List Bytes32) {
     let sender : Address ← caller

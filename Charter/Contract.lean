@@ -17,78 +17,70 @@ structure Address where
   val : Fin (2 ^ 160)
   deriving DecidableEq, Repr
 
-/-- A 256-bit unsigned word. -/
-structure UInt256 where
-  val : Fin (2 ^ 256)
+/-- An unsigned word of `n` bits: Solidity `uintN`. -/
+structure UIntN (n : Nat) where
+  val : Fin (2 ^ n)
   deriving DecidableEq, Repr
+
+/-- A 256-bit unsigned word. -/
+abbrev UInt256 := UIntN 256
+/-- A 128-bit unsigned word. Two of them share one storage slot. -/
+abbrev UInt128 := UIntN 128
+/-- A 120-bit unsigned word. -/
+abbrev UInt120 := UIntN 120
 
 /-- A 32-byte value, such as a hash or a commitment. -/
 structure Bytes32 where
   val : Fin (2 ^ 256)
   deriving DecidableEq, Repr
 
-/-- A 128-bit unsigned word. Two of them share one storage slot. -/
-structure UInt128 where
-  val : Fin (2 ^ 128)
-  deriving DecidableEq, Repr
-
-/-- A 120-bit unsigned word. -/
-structure UInt120 where
-  val : Fin (2 ^ 120)
-  deriving DecidableEq, Repr
-
-/-- A word narrower than 256 bits: its bound, and the value of a number below the bound. -/
+/-- An unsigned word: its width, its number, and the word of a number below the bound. -/
 class Word (α : Type) where
   bits : Nat
   toNat : α → Nat
   ofNat? : Nat → Option α
-  toNat_lt : ∀ a, toNat a < 2 ^ bits
-  bits_le : bits ≤ 256
 
-instance : Word UInt128 where
-  bits := 128
+instance : Word (UIntN n) where
+  bits := n
   toNat x := x.val.val
-  ofNat? n := if h : n < 2 ^ 128 then some ⟨⟨n, h⟩⟩ else none
-  toNat_lt x := x.val.isLt
-  bits_le := by decide
+  ofNat? m := if h : m < 2 ^ n then some ⟨⟨m, h⟩⟩ else none
 
-instance : Word UInt120 where
-  bits := 120
-  toNat x := x.val.val
-  ofNat? n := if h : n < 2 ^ 120 then some ⟨⟨n, h⟩⟩ else none
-  toNat_lt x := x.val.isLt
-  bits_le := by decide
-
-/-- The 256-bit word of a narrower word: the same number. -/
+/-- The 256-bit word of a word of at most 256 bits: the same number. -/
 def Word.widen [Word α] (a : α) : UInt256 :=
-  ⟨⟨Word.toNat a, Nat.lt_of_lt_of_le (Word.toNat_lt a)
-    (Nat.pow_le_pow_right (by decide) Word.bits_le)⟩⟩
+  ⟨⟨Word.toNat a % 2 ^ 256, Nat.mod_lt _ (Nat.two_pow_pos 256)⟩⟩
 
 /-- The 32-byte value of a word or an address: the same number, zero-extended, as Solidity's
 `bytes32(uint256(x))` and `bytes32(uint256(uint160(a)))` give. -/
 class ToBytes32 (α : Type) where
   toBytes32 : α → Bytes32
 
-instance : ToBytes32 UInt256 := ⟨fun x => ⟨x.val⟩⟩
+-- A word's 32 bytes come from `Word.widen`.
 instance : ToBytes32 Address :=
   ⟨fun a => ⟨⟨a.val.val, Nat.lt_of_lt_of_le a.val.isLt (Nat.pow_le_pow_right (by decide) (by decide))⟩⟩⟩
 instance [Word α] : ToBytes32 α := ⟨fun x => ⟨(Word.widen x).val⟩⟩
 
-instance : OfNat UInt128 n := ⟨⟨n % 2 ^ 128, Nat.mod_lt _ (Nat.two_pow_pos 128)⟩⟩
-instance : OfNat UInt120 n := ⟨⟨n % 2 ^ 120, Nat.mod_lt _ (Nat.two_pow_pos 120)⟩⟩
-instance : LT UInt128 := ⟨fun a b => a.val < b.val⟩
-instance : LE UInt128 := ⟨fun a b => a.val ≤ b.val⟩
-instance (a b : UInt128) : Decidable (a < b) := inferInstanceAs (Decidable (a.val < b.val))
-instance (a b : UInt128) : Decidable (a ≤ b) := inferInstanceAs (Decidable (a.val ≤ b.val))
-
-/-- A word literal: `n mod 2^256`. -/
-instance : OfNat UInt256 n := ⟨⟨n % 2 ^ 256, Nat.mod_lt _ (Nat.two_pow_pos 256)⟩⟩
+/-- A word literal: `m mod 2^n`. -/
+instance : OfNat (UIntN n) m := ⟨⟨m % 2 ^ n, Nat.mod_lt _ (Nat.two_pow_pos n)⟩⟩
 
 /-- Words compare as numbers. -/
-instance : LT UInt256 := ⟨fun a b => a.val < b.val⟩
-instance : LE UInt256 := ⟨fun a b => a.val ≤ b.val⟩
-instance (a b : UInt256) : Decidable (a < b) := inferInstanceAs (Decidable (a.val < b.val))
-instance (a b : UInt256) : Decidable (a ≤ b) := inferInstanceAs (Decidable (a.val ≤ b.val))
+instance : LT (UIntN n) := ⟨fun a b => a.val < b.val⟩
+instance : LE (UIntN n) := ⟨fun a b => a.val ≤ b.val⟩
+instance (a b : UIntN n) : Decidable (a < b) := inferInstanceAs (Decidable (a.val < b.val))
+instance (a b : UIntN n) : Decidable (a ≤ b) := inferInstanceAs (Decidable (a.val ≤ b.val))
+
+/-- Words of one width take the remainder as numbers; `a % 0 = a`, as Lean's `Fin` gives. The
+emitted Solidity takes `%` only with a divisor that is a nonzero literal. -/
+instance : Mod (UIntN n) := ⟨fun a b => ⟨a.val % b.val⟩⟩
+
+/-- The word of a 32-byte value: the same number (Solidity `uint256(b)`). -/
+def Bytes32.toWord (b : Bytes32) : UInt256 := ⟨b.val⟩
+
+/-- A value whose `uint256` is the same number: Solidity `uint256(x)`. -/
+class AsWord (α : Type) where
+  asWord : α → UInt256
+
+instance : AsWord Bytes32 := ⟨Bytes32.toWord⟩
+instance : AsWord (UIntN n) := ⟨Word.widen⟩
 
 /-! ## Storage types -/
 
@@ -125,10 +117,10 @@ class AbiType (α : Type) where
   encode : α → ByteArray
   decode : ByteArray → Option α
 
-instance : AbiType UInt256 where
-  solidityName := "uint256"
+instance : AbiType (UIntN n) where
+  solidityName := s!"uint{n}"
   encode x := wordBytes x.val.val
-  decode b := (wordValue b).bind fun n => if h : n < 2 ^ 256 then some ⟨⟨n, h⟩⟩ else none
+  decode b := (wordValue b).bind Word.ofNat?
 
 instance : AbiType Bytes32 where
   solidityName := "bytes32"
@@ -140,15 +132,23 @@ instance : AbiType Address where
   encode x := wordBytes x.val.val
   decode b := (wordValue b).bind fun n => if h : n < 2 ^ 160 then some ⟨⟨n, h⟩⟩ else none
 
-instance : AbiType UInt128 where
-  solidityName := "uint128"
-  encode x := wordBytes x.val.val
-  decode b := (wordValue b).bind Word.ofNat?
+/-- A fixed-size array value given by its elements: Solidity `[a, b]`. Its ABI encoding is the
+elements' encodings, one after the other, the encoding of a static array. -/
+structure Static (α : Type) where
+  elems : List α
 
-instance : AbiType UInt120 where
-  solidityName := "uint120"
-  encode x := wordBytes x.val.val
-  decode b := (wordValue b).bind Word.ofNat?
+instance [AbiType α] : AbiType (Static α) where
+  solidityName := s!"{AbiType.solidityName α}[]"
+  encode xs := xs.elems.foldl (fun acc x => acc ++ AbiType.encode x) ByteArray.empty
+  decode _ := none
+
+instance : AbiType Bool where
+  solidityName := "bool"
+  encode b := wordBytes (if b then 1 else 0)
+  decode b := match wordValue b with
+    | some 0 => some false
+    | some 1 => some true
+    | _ => none
 
 /-! ## The monad -/
 
@@ -167,6 +167,8 @@ structure World where
   /-- The return data of a call of a linked library function, by `"Library.function"` and the
   ABI-encoded arguments; `none` when it reverts. -/
   library : String → ByteArray → Option ByteArray
+  /-- Keccak-256 of a byte string. -/
+  keccak : ByteArray → Bytes32
 
 /-- The context of one call. -/
 structure Env where
@@ -246,6 +248,10 @@ def libCall (fn : String) (data : ByteArray) (e : ε) : Contract σ ε ByteArray
     match env.ext.library fn data with
     | some out => .ok out s []
     | none => .revert e
+
+/-- Keccak-256 of `data` (Solidity `keccak256(data)`). -/
+def keccak (data : ByteArray) : Contract σ ε Bytes32 :=
+  fun env s => .ok (env.ext.keccak data) s []
 
 /-- Run `body` for each index below `n`, after a check that `n` is at most `bound`
 (design record §4: every loop has a declared bound). -/
@@ -341,7 +347,7 @@ end Contract
 inductive Construct where
   | getField | setField | mapRead | mapWrite | require | emit | tokenCall | extCall | forBounded
   | caller | selfAddress | revert | addChecked | subChecked | mulChecked | divChecked | decode
-  | widen | narrow | libCall
+  | widen | narrow | libCall | keccak
   deriving DecidableEq, Repr
 
 /-- The Solidity text of each construct, with `$`-named holes that the emitter fills. -/
@@ -365,6 +371,7 @@ def Construct.toSolidity : Construct → String
   | .decode => "$x = abi.decode($data, ($Type));"
   | .widen => "$x = $a;"
   | .narrow => "if ($a > type($Type).max) revert $Error(); $x = $Type($a);"
-  | .libCall => "$x = $Library.$fn([$args]);"
+  | .libCall => "$x = $Library.$fn($args);"
+  | .keccak => "$x = keccak256($data);"
 
 end Charter
