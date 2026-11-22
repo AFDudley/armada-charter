@@ -5,3 +5,4 @@
 -/
 import Charter.Basic
 import Charter.Contract
+import Charter.Sol
