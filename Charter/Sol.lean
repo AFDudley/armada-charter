@@ -62,6 +62,8 @@ inductive Expr where
   | structLit (name : String) (args : List Expr)
   /-- `T(e)`: a conversion to a narrower or wider integer type. -/
   | cast (ty : SolType) (e : Expr)
+  /-- `[a, b]`: a fixed-size array value. -/
+  | arrayLit (elems : List Expr)
   deriving Repr, Inhabited
 
 /-- A statement. -/
@@ -142,11 +144,22 @@ structure InterfaceDecl where
   functions : List (String × List Param)
   deriving Repr
 
+/-- A linked library function with one parameter and one result. The file holds a stub whose body
+reverts, as armada-poc `contracts/privacy-pool/types/PoseidonLibs.sol` does; the deploy links the
+real library in its place. -/
+structure LibraryDecl where
+  name : String
+  function : String
+  param : SolType
+  result : SolType
+  deriving Repr
+
 /-- A source file: the interfaces it calls through, then one contract. -/
 structure Contract where
   name : String
   license : String
   interfaces : List InterfaceDecl := []
+  libraries : List LibraryDecl := []
   errors : List ErrorDecl := []
   events : List EventDecl := []
   structs : List StructDecl := []
@@ -201,6 +214,7 @@ partial def Expr.print : Expr → String
   | .call fn args => s!"{fn}({", ".intercalate (args.map Expr.print)})"
   | .structLit n args => s!"{n}({", ".intercalate (args.map Expr.print)})"
   | .cast t e => s!"{t.print}({e.print})"
+  | .arrayLit es => s!"[{", ".intercalate (es.map Expr.print)}]"
 
 partial def Stmt.print (ind : String) : Stmt → String
   | .decl t n v => s!"{ind}{t.printLocal} {n} = {v.print};\n"
@@ -242,6 +256,9 @@ def Contract.print (c : Contract) : String :=
     s!"interface {i.name} \{\n" ++ String.join (i.functions.map fun (fn, ps) =>
       s!"    function {fn}({", ".intercalate (ps.map Param.print)}) external returns (bool);\n")
       ++ "}\n\n")
+  let libs := String.join (c.libraries.map fun l =>
+    s!"library {l.name} \{\n    function {l.function}({l.param.printLocal} input) public pure returns ({l.result.printLocal}) \{\n"
+      ++ s!"        (input);\n        revert(\"{l.name}: library not linked\");\n    }\n}\n\n")
   let errors := String.join (c.errors.map fun e => s!"    error {e.name}();\n")
   let events := String.join (c.events.map fun e =>
     s!"    event {e.name}({", ".intercalate (e.params.map fun p => s!"{p.ty.print} {p.name}")});\n")
@@ -252,7 +269,7 @@ def Contract.print (c : Contract) : String :=
   let ctor := s!"    constructor({", ".intercalate (c.ctorParams.map Param.print)}) \{\n"
     ++ String.join (c.ctorBody.map (Stmt.print "        ")) ++ "    }\n"
   let fns := String.join (c.functions.map fun f => "\n" ++ f.print)
-  s!"// SPDX-License-Identifier: {c.license}\npragma solidity 0.8.31;\n\n{ifaces}"
+  s!"// SPDX-License-Identifier: {c.license}\npragma solidity 0.8.31;\n\n{ifaces}{libs}"
     ++ s!"contract {c.name} \{\n{errors}{events}{structs}{vars}\n{ctor}{fns}}\n"
 
 end Charter.Sol

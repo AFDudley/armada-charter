@@ -35,6 +35,11 @@ contract DemoSol storage Storage errors Error
   immutable hasher : Address
   immutable maxN : Nat
   event Counted (c : UInt256)
+  library PoseidonT3 poseidon (input : FixedArray 2 Bytes32) : Bytes32
+  internal function poseidon2 (a : Bytes32) (b : Bytes32) : Bytes32 {
+    let h : Bytes32 ← libcall PoseidonT3 poseidon(a, b) hasherFailed
+    return h
+  }
   internal function hash2 (a : Bytes32) (b : Bytes32) : Bytes32 {
     let out : ByteArray ← call hasher encode(a, b) hasherFailed
     let h : Bytes32 ← decode out hasherFailed

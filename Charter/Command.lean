@@ -60,6 +60,7 @@ syntax (name := valueR) &"value" charter_expr:max : charter_rhs
 syntax (name := widenR) &"widen" charter_expr:max : charter_rhs
 syntax (name := narrowR) &"narrow" charter_expr:max ident : charter_rhs
 syntax (name := fnR) ident "(" charter_expr,* ")" : charter_rhs
+syntax (name := libR) &"libcall" ident ident "(" charter_expr,* ")" ident : charter_rhs
 
 declare_syntax_cat charter_stmt (behavior := both)
 syntax "let " ident " : " term:max " ← " charter_rhs : charter_stmt
@@ -84,6 +85,7 @@ syntax (name := immD) &"immutable" ident " : " term:max : charter_decl
 syntax (name := eventD) &"event" ident charter_binder* : charter_decl
 syntax (name := fnD) (&"internal")? &"function" ident charter_binder* (" : " term:max)?
   " {" charter_stmt* "}" : charter_decl
+syntax (name := libD) &"library" ident ident "(" ident " : " term ")" " : " term:max : charter_decl
 
 /-- `contract C storage S errors E decls`. -/
 syntax (name := contractCmd) "contract " ident &"storage" ident &"errors" ident charter_decl* :
@@ -327,6 +329,19 @@ def transRhs (c : Ctx) (x : Ident) (ty : Term) (rhs : Syntax) :
       #[← `(Charter.Sol.Stmt.requireErr
             (Charter.Sol.Expr.binOp .le $sv (Charter.Sol.Expr.lit $maxLit)) $(strLit e)),
         ← decl (← `(Charter.Sol.Expr.cast $sty $sv))])
+  else if k == ``libR then
+    -- libcall L fn(args) err
+    let lib : Ident := ⟨rhs[1]⟩
+    let fn : Ident := ⟨rhs[2]⟩
+    let e : Ident := ⟨rhs[6]⟩
+    let parts ← (exprArgs rhs[4]).mapM (transExpr c)
+    let data ← parts.foldlM (fun acc (l, _) => `($acc ++ Charter.AbiType.encode $l))
+      (← `(ByteArray.empty))
+    let key := Syntax.mkStrLit s!"{lib.getId}.{fn.getId}"
+    return (← `(Charter.Contract.libCall $key $data $(c.err e) >>= fun out =>
+        Charter.Contract.decode (α := $ty) out $(c.err e)),
+      #[← decl (← `(Charter.Sol.Expr.call $key
+          [Charter.Sol.Expr.arrayLit $(← quoteList (parts.map (·.2)))]))])
   else if k == ``fnR then
     let fn : Ident := ⟨rhs[0]⟩
     let parts ← (exprArgs rhs[2]).mapM (transExpr c)
@@ -477,6 +492,7 @@ def elabContract : CommandElab := fun stx => do
   let ctx : Ctx := { cname := ns, storage, errors, immutables := imms.map (·.1.getId), structs }
   let mut solFns : Array Term := #[]
   let mut solEvents : Array Term := #[]
+  let mut solLibs : Array Term := #[]
   for d in decls do
     if d.getKind == ``eventD then
       let ev : Ident := ⟨d[1]⟩
@@ -485,6 +501,16 @@ def elabContract : CommandElab := fun stx => do
       let paramList ← liftTermElabM <| quoteList params
       solEvents := solEvents.push (← liftTermElabM
         `(({ name := $(strLit ev), params := $paramList } : Charter.Sol.EventDecl)))
+    else if d.getKind == ``libD then
+      -- library L fn (input : T) : R
+      let lib : Ident := ⟨d[1]⟩
+      let fn : Ident := ⟨d[2]⟩
+      let solLib ← liftTermElabM do
+        let pty ← quoteType (← elabSolType ctx ⟨d[6]⟩)
+        let rty ← quoteType (← elabSolType ctx ⟨d[9]⟩)
+        `(({ name := $(strLit lib), function := $(strLit fn), param := $pty, result := $rty } :
+            Charter.Sol.LibraryDecl))
+      solLibs := solLibs.push solLib
     else if d.getKind == ``fnD then
       -- [internal] function f binders [: R] { body }
       let internal := !d[0].isNone
@@ -548,6 +574,7 @@ def elabContract : CommandElab := fun stx => do
     `(({ name := $nameLit
          license := "UNLICENSED"
          interfaces := [$iface]
+         libraries := $(← quoteList solLibs)
          errors := $errList
          events := $eventList
          structs := $structList

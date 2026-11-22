@@ -154,6 +154,9 @@ structure World where
   tokenAccepts : Address → TokenCall → Bool
   /-- The return data of an external call, or `none` when the callee reverts. -/
   call : Address → ByteArray → Option ByteArray
+  /-- The return data of a call of a linked library function, by `"Library.function"` and the
+  ABI-encoded arguments; `none` when it reverts. -/
+  library : String → ByteArray → Option ByteArray
 
 /-- The context of one call. -/
 structure Env where
@@ -223,6 +226,14 @@ def tokenCall (token : Address) (c : TokenCall) (e : ε) : Contract σ ε Unit :
 def extCall (target : Address) (data : ByteArray) (e : ε) : Contract σ ε ByteArray :=
   fun env s =>
     match env.ext.call target data with
+    | some out => .ok out s []
+    | none => .revert e
+
+/-- Call a function of a linked library (`Library.function`) and return its return data; revert
+with `e` when it reverts. -/
+def libCall (fn : String) (data : ByteArray) (e : ε) : Contract σ ε ByteArray :=
+  fun env s =>
+    match env.ext.library fn data with
     | some out => .ok out s []
     | none => .revert e
 
@@ -320,7 +331,7 @@ end Contract
 inductive Construct where
   | getField | setField | mapRead | mapWrite | require | emit | tokenCall | extCall | forBounded
   | caller | selfAddress | revert | addChecked | subChecked | mulChecked | divChecked | decode
-  | widen | narrow
+  | widen | narrow | libCall
   deriving DecidableEq, Repr
 
 /-- The Solidity text of each construct, with `$`-named holes that the emitter fills. -/
@@ -344,5 +355,6 @@ def Construct.toSolidity : Construct → String
   | .decode => "$x = abi.decode($data, ($Type));"
   | .widen => "$x = $a;"
   | .narrow => "if ($a > type($Type).max) revert $Error(); $x = $Type($a);"
+  | .libCall => "$x = $Library.$fn([$args]);"
 
 end Charter
