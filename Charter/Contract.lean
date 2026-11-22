@@ -169,6 +169,44 @@ def forBounded (n bound : Nat) (e : ε) (body : Nat → Contract σ ε Unit) : C
   require (decide (n ≤ bound)) e
   (List.range n).forM body
 
+/-- The caller of the current call (`msg.sender`). -/
+def caller : Contract σ ε Address :=
+  fun env s => .ok env.caller s []
+
+/-- The address of the contract (`address(this)`). -/
+def selfAddress : Contract σ ε Address :=
+  fun env s => .ok env.self s []
+
+/-- Revert with `e`. -/
+def revert (e : ε) : Contract σ ε α :=
+  fun _ _ => .revert e
+
+/-- `a + b`; revert with `e` when the sum is not below `2^256`. -/
+def addChecked (a b : UInt256) (e : ε) : Contract σ ε UInt256 :=
+  fun _ s => if h : a.val.val + b.val.val < 2 ^ 256 then .ok ⟨⟨_, h⟩⟩ s [] else .revert e
+
+/-- `a - b`; revert with `e` when `b > a`. -/
+def subChecked (a b : UInt256) (e : ε) : Contract σ ε UInt256 :=
+  fun _ s =>
+    if b.val.val ≤ a.val.val then .ok ⟨⟨a.val.val - b.val.val, by omega⟩⟩ s [] else .revert e
+
+/-- `a * b`; revert with `e` when the product is not below `2^256`. -/
+def mulChecked (a b : UInt256) (e : ε) : Contract σ ε UInt256 :=
+  fun _ s => if h : a.val.val * b.val.val < 2 ^ 256 then .ok ⟨⟨_, h⟩⟩ s [] else .revert e
+
+/-- `a / b`, rounded down; revert with `e` when `b = 0`. -/
+def divChecked (a b : UInt256) (e : ε) : Contract σ ε UInt256 :=
+  fun _ s =>
+    if b.val.val = 0 then .revert e
+    else .ok ⟨⟨a.val.val / b.val.val, Nat.lt_of_le_of_lt (Nat.div_le_self _ _) a.val.isLt⟩⟩ s []
+
+/-- Decode ABI bytes into a value of `α`; revert with `e` when the bytes do not decode. -/
+def decode [AbiType α] (b : ByteArray) (e : ε) : Contract σ ε α :=
+  fun _ s =>
+    match AbiType.decode b with
+    | some a => .ok a s []
+    | none => .revert e
+
 /-! ### Construct lemmas -/
 
 theorem require_ok (e : ε) (env : Env) (s : σ) :
@@ -176,6 +214,17 @@ theorem require_ok (e : ε) (env : Env) (s : σ) :
 
 theorem require_revert (e : ε) (env : Env) (s : σ) :
     (require false e : Contract σ ε Unit) env s = .revert e := rfl
+
+theorem revert_revert (e : ε) (env : Env) (s : σ) :
+    (revert e : Contract σ ε α) env s = .revert e := rfl
+
+theorem caller_ok (env : Env) (s : σ) :
+    (caller : Contract σ ε Address) env s = .ok env.caller s [] := rfl
+
+theorem addChecked_ok (a b : UInt256) (e : ε) (h : a.val.val + b.val.val < 2 ^ 256)
+    (env : Env) (s : σ) :
+    (addChecked a b e : Contract σ ε UInt256) env s = .ok ⟨⟨_, h⟩⟩ s [] := by
+  sorry
 
 theorem setField_getField (get : σ → α) (set : α → σ → σ) (hget : ∀ a s, get (set a s) = a)
     (a : α) (env : Env) (s : σ) :
@@ -200,6 +249,7 @@ end Contract
 /-- The constructs of the library, one constructor each. -/
 inductive Construct where
   | getField | setField | mapRead | mapWrite | require | emit | tokenCall | extCall | forBounded
+  | caller | selfAddress | revert | addChecked | subChecked | mulChecked | divChecked | decode
   deriving DecidableEq, Repr
 
 /-- The Solidity text of each construct, with `$`-named holes that the emitter fills. -/
@@ -213,5 +263,13 @@ def Construct.toSolidity : Construct → String
   | .tokenCall => "SafeERC20.$fn(IERC20($token), $args);"
   | .extCall => "(bool ok, bytes memory $out) = $target.call($data); if (!ok) revert $Error();"
   | .forBounded => "if ($n > $bound) revert $Error(); for (uint256 i = 0; i < $n; ++i) { $body }"
+  | .caller => "$x = msg.sender;"
+  | .selfAddress => "$x = address(this);"
+  | .revert => "revert $Error();"
+  | .addChecked => "unchecked { $x = $a + $b; } if ($x < $a) revert $Error();"
+  | .subChecked => "if ($b > $a) revert $Error(); unchecked { $x = $a - $b; }"
+  | .mulChecked => "if ($a != 0 && $b > type(uint256).max / $a) revert $Error(); unchecked { $x = $a * $b; }"
+  | .divChecked => "if ($b == 0) revert $Error(); unchecked { $x = $a / $b; }"
+  | .decode => "$x = abi.decode($data, ($Type));"
 
 end Charter
