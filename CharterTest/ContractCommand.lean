@@ -40,6 +40,11 @@ contract DemoSol storage Storage errors Error
     let h : Bytes32 ← libcall PoseidonT3 poseidon(a, b) hasherFailed
     return h
   }
+  library PoseidonT4 poseidon (input : FixedArray 3 Bytes32) : Bytes32
+  internal function commitment (npk : Bytes32) (token : Address) (value : UInt120) : Bytes32 {
+    let c : Bytes32 ← libcall PoseidonT4 poseidon(npk, addressWord(token), uintWord(value)) hasherFailed
+    return c
+  }
   internal function hash2 (a : Bytes32) (b : Bytes32) : Bytes32 {
     let out : ByteArray ← call hasher encode(a, b) hasherFailed
     let h : Bytes32 ← decode out hasherFailed

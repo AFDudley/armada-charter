@@ -15,6 +15,7 @@ inductive SolType where
   | uint256
   | uint128
   | uint120
+  | uint160
   | address
   | bool
   | bytes32
@@ -175,6 +176,7 @@ def SolType.print : SolType → String
   | .uint256 => "uint256"
   | .uint128 => "uint128"
   | .uint120 => "uint120"
+  | .uint160 => "uint160"
   | .address => "address"
   | .bool => "bool"
   | .bytes32 => "bytes32"

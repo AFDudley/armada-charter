@@ -41,6 +41,8 @@ syntax:35 charter_expr:36 " && " charter_expr:35 : charter_expr
 syntax:30 charter_expr:31 " || " charter_expr:30 : charter_expr
 syntax:max (name := encodeE) &"encode" "(" charter_expr,* ")" : charter_expr
 syntax:max (name := makeE) &"make" ident "(" charter_expr,* ")" : charter_expr
+syntax:max (name := addrWordE) &"addressWord" "(" charter_expr ")" : charter_expr
+syntax:max (name := uintWordE) &"uintWord" "(" charter_expr ")" : charter_expr
 
 declare_syntax_cat charter_key
 syntax "[" charter_expr "]" : charter_key
@@ -143,6 +145,7 @@ partial def quoteType : Sol.SolType → TermElabM Term
   | .uint256 => `(Charter.Sol.SolType.uint256)
   | .uint128 => `(Charter.Sol.SolType.uint128)
   | .uint120 => `(Charter.Sol.SolType.uint120)
+  | .uint160 => `(Charter.Sol.SolType.uint160)
   | .address => `(Charter.Sol.SolType.address)
   | .bool => `(Charter.Sol.SolType.bool)
   | .bytes32 => `(Charter.Sol.SolType.bytes32)
@@ -204,6 +207,15 @@ partial def transExpr (c : Ctx) (stx : TSyntax `charter_expr) : TermElabM (Term 
     let lean ← parts.foldlM (fun acc (l, _) => `($acc ++ Charter.AbiType.encode $l))
       (← `(ByteArray.empty))
     return (lean, ← `(Charter.Sol.Expr.abiEncode $(← quoteList (parts.map (·.2)))))
+  if stx.raw.getKind == ``addrWordE then
+    let (l, s) ← transExpr c ⟨stx.raw[2]⟩
+    return (← `(Charter.ToBytes32.toBytes32 $l),
+      ← `(Charter.Sol.Expr.cast .bytes32
+          (Charter.Sol.Expr.cast .uint256 (Charter.Sol.Expr.cast .uint160 $s))))
+  if stx.raw.getKind == ``uintWordE then
+    let (l, s) ← transExpr c ⟨stx.raw[2]⟩
+    return (← `(Charter.ToBytes32.toBytes32 $l),
+      ← `(Charter.Sol.Expr.cast .bytes32 (Charter.Sol.Expr.cast .uint256 $s)))
   if stx.raw.getKind == ``makeE then
     let s : Ident := ⟨stx.raw[1]⟩
     let parts ← (exprArgs stx.raw[3]).mapM (transExpr c)

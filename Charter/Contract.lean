@@ -64,6 +64,16 @@ def Word.widen [Word α] (a : α) : UInt256 :=
   ⟨⟨Word.toNat a, Nat.lt_of_lt_of_le (Word.toNat_lt a)
     (Nat.pow_le_pow_right (by decide) Word.bits_le)⟩⟩
 
+/-- The 32-byte value of a word or an address: the same number, zero-extended, as Solidity's
+`bytes32(uint256(x))` and `bytes32(uint256(uint160(a)))` give. -/
+class ToBytes32 (α : Type) where
+  toBytes32 : α → Bytes32
+
+instance : ToBytes32 UInt256 := ⟨fun x => ⟨x.val⟩⟩
+instance : ToBytes32 Address :=
+  ⟨fun a => ⟨⟨a.val.val, Nat.lt_of_lt_of_le a.val.isLt (Nat.pow_le_pow_right (by decide) (by decide))⟩⟩⟩
+instance [Word α] : ToBytes32 α := ⟨fun x => ⟨(Word.widen x).val⟩⟩
+
 instance : OfNat UInt128 n := ⟨⟨n % 2 ^ 128, Nat.mod_lt _ (Nat.two_pow_pos 128)⟩⟩
 instance : OfNat UInt120 n := ⟨⟨n % 2 ^ 120, Nat.mod_lt _ (Nat.two_pow_pos 120)⟩⟩
 instance : LT UInt128 := ⟨fun a b => a.val < b.val⟩
