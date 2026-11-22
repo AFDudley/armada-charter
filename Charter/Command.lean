@@ -536,6 +536,27 @@ partial def transBlock (c : Ctx) (body : Array (TSyntax `charter_stmt)) :
 
 end
 
+/-! ## Mutability -/
+
+/-- The Solidity mutability that a statement needs: 0 for `pure`, 1 for `view`, 2 for a state
+change. A write, an event, a token call and an external call change state; a storage read,
+`caller`, `selfAddress`, a reference to an immutable and a call of an imported library read it; a
+call of a declared library is `pure` (its stub is `public pure`); an internal call needs what the
+callee needs (`known`, the functions declared before it), and an unknown callee changes state. -/
+partial def mutLevel (imms : Array Name) (libs : Array Name) (known : Array (Name × Nat))
+    (s₀ : Syntax) : Nat :=
+  let s := unchoice s₀
+  let k := s.getKind
+  let here : Nat :=
+    if k == ``writeS || k == ``writeAtS || k == ``emitS || k == ``transferS || k == ``callR then 2
+    else if k == ``readR || k == ``readAtR || k == ``callerR || k == ``selfR then 1
+    else if k == ``libR then (if libs.contains s[1].getId then 0 else 1)
+    else if k == ``fnR || k == ``callS then
+      ((known.find? (·.1 == s[0].getId)).map (·.2)).getD 2
+    else if s.isIdent && imms.contains s.getId then 1
+    else 0
+  s.getArgs.foldl (fun acc a => max acc (mutLevel imms libs known a)) here
+
 /-! ## The command -/
 
 /-- Elaborate a command written as text. The command uses it for the `Immutables` structure,
@@ -575,6 +596,9 @@ def elabContract : CommandElab := fun stx => do
   let imports : Array String := decls.filterMap fun d =>
     if d.getKind == ``usesD then d[1].isStrLit? else none
   let mut solFns : Array Term := #[]
+  let mut known : Array (Name × Nat) := #[]
+  let libNames : Array Name := decls.filterMap fun d =>
+    if d.getKind == ``libD then some d[1].getId else none
   let mut solEvents : Array Term := #[]
   let mut solLibs : Array Term := #[]
   let mut ctorParamsExtra : Array Term := #[]
@@ -635,8 +659,13 @@ def elabContract : CommandElab := fun stx => do
           else `(Charter.Sol.Visibility.external)
         let bodyList ← quoteList solBody
         let paramList ← quoteList params
-        `(({ name := $(strLit fn), vis := $vis, params := $paramList, body := $bodyList, result := $retSol } : Charter.Sol.Function))
+        let level := body.foldl (fun acc st =>
+          max acc (mutLevel (imms.map (·.1.getId)) libNames known st.raw)) 0
+        let mutLit := Syntax.mkStrLit (if level == 0 then "pure" else if level == 1 then "view" else "")
+        `(({ name := $(strLit fn), vis := $vis, params := $paramList, body := $bodyList, result := $retSol, mutability := $mutLit } : Charter.Sol.Function))
       solFns := solFns.push solFn
+      known := known.push (fn.getId,
+        body.foldl (fun acc st => max acc (mutLevel (imms.map (·.1.getId)) libNames known st.raw)) 0)
   -- The storage variables, the immutables, the constructor, the errors and the structs.
   let solDef ← liftTermElabM do
     let env ← getEnv

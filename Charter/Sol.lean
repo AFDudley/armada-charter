@@ -137,6 +137,8 @@ structure Function where
   vis : Visibility
   params : List Param
   result : Option SolType := none
+  /-- `pure`, `view`, or empty for a function that changes state. -/
+  mutability : String := ""
   body : List Stmt
   deriving Repr
 
@@ -246,7 +248,8 @@ def Function.print (f : Function) : String :=
   let ret := match f.result with
     | some t => s!" returns ({t.printLocal})"
     | none => ""
-  s!"    function {f.name}({", ".intercalate (f.params.map Param.print)}) {vis}{ret} \{\n"
+  let modifier := if f.mutability.isEmpty then "" else " " ++ f.mutability
+  s!"    function {f.name}({", ".intercalate (f.params.map Param.print)}) {vis}{modifier}{ret} \{\n"
     ++ String.join (f.body.map (Stmt.print "        ")) ++ "    }\n"
 
 def StateVar.print (v : StateVar) : String :=
