@@ -67,7 +67,7 @@ syntax (name := narrowR) &"narrow" charter_expr:max ident : charter_rhs
 syntax (name := fnR) ident "(" charter_expr,* ")" : charter_rhs
 syntax (name := libR) &"libcall" ident ident "(" charter_expr,* ")" ident : charter_rhs
 syntax (name := keccakR) &"keccak" charter_expr:max : charter_rhs
-syntax (name := packR) &"pack" "(" charter_expr,* ";" ident,* ")" : charter_rhs
+syntax (name := packR) &"pack" "(" charter_expr,* ";" ident,* (";" charter_expr,*)? ")" : charter_rhs
 
 declare_syntax_cat charter_stmt (behavior := both)
 syntax "let " ident " : " term:max " ← " charter_rhs : charter_stmt
@@ -222,8 +222,7 @@ def exprArgs (stx : Syntax) : Array (TSyntax `charter_expr) :=
 partial def transExpr (c : Ctx) (stx : TSyntax `charter_expr) : TermElabM (Term × Term) := do
   if stx.raw.getKind == ``encodeE then
     let parts ← (exprArgs stx.raw[2]).mapM (transExpr c)
-    let lean ← parts.foldlM (fun acc (l, _) => `($acc ++ Charter.AbiType.encode $l))
-      (← `(ByteArray.empty))
+    let lean ← `(Charter.abiTuple [$(← parts.mapM fun (l, _) => `(Charter.AbiType.part $l)),*])
     return (lean, ← `(Charter.Sol.Expr.abiEncode $(← quoteList (parts.map (·.2)))))
   if stx.raw.getKind == ``addrWordE then
     let (l, s) ← transExpr c ⟨stx.raw[2]⟩
@@ -373,8 +372,7 @@ def transRhs (c : Ctx) (x : Ident) (ty : Term) (rhs₀ : Syntax) :
     let fn : Ident := ⟨rhs[2]⟩
     let e : Ident := ⟨rhs[6]⟩
     let parts ← (exprArgs rhs[4]).mapM (transExpr c)
-    let data ← parts.foldlM (fun acc (l, _) => `($acc ++ Charter.AbiType.encode $l))
-      (← `(ByteArray.empty))
+    let data ← `(Charter.abiTuple [$(← parts.mapM fun (l, _) => `(Charter.AbiType.part $l)),*])
     let key := Syntax.mkStrLit s!"{lib.getId}.{fn.getId}"
     return (← `(Charter.Contract.libCall $key $data $(c.err e) >>= fun out =>
         Charter.Contract.decode (α := $ty) out $(c.err e)),
@@ -384,16 +382,20 @@ def transRhs (c : Ctx) (x : Ident) (ty : Term) (rhs₀ : Syntax) :
     return (← `(Charter.Contract.keccak $ld),
       #[← decl (← `(Charter.Sol.Expr.call "keccak256" [$sd]))])
   else if k == ``packR then
-    -- pack(s₁, …; a₁, …): the words of the scalars, then of each array's elements
+    -- pack(s₁, …; a₁, …; t₁, …): the words of the first scalars, of each array's elements, and
+    -- of the last scalars, in order
     let scalars ← (exprArgs rhs[2]).mapM (transExpr c)
     let arrays : Array Ident := rhs[4].getSepArgs.map (⟨·⟩)
+    let trailing ← if rhs[5].isNone then pure #[] else (exprArgs rhs[5][1]).mapM (transExpr c)
     let head ← `(([$(← scalars.mapM fun (l, _) => `(Charter.AsWord.asWord $l)),*] : List Charter.UInt256))
+    let tail ← `(([$(← trailing.mapM fun (l, _) => `(Charter.AsWord.asWord $l)),*] : List Charter.UInt256))
     let lean ← arrays.foldlM (fun acc a => `($acc ++ List.map Charter.AsWord.asWord $(c.ident a))) head
+    let lean ← `($lean ++ $tail)
     let lenOf (a : Ident) : TermElabM Term :=
       `(Charter.Sol.Expr.ident $(Syntax.mkStrLit s!"{a.getId}.length"))
     let k := Syntax.mkNumLit (toString scalars.size)
     let len ← arrays.foldlM (fun acc a => do `(Charter.Sol.Expr.binOp .add $acc $(← lenOf a)))
-      (← `(Charter.Sol.Expr.lit $k))
+      (← `(Charter.Sol.Expr.lit $(Syntax.mkNumLit (toString (scalars.size + trailing.size)))))
     let mut sol : Array Term := #[← decl (← `(Charter.Sol.Expr.newArray .uint256 $len))]
     for h : i in [0:scalars.size] do
       let s := scalars[i].2
@@ -410,6 +412,12 @@ def transRhs (c : Ctx) (x : Ident) (ty : Term) (rhs₀ : Syntax) :
           (Charter.Sol.Expr.cast .uint256
             (Charter.Sol.Expr.index (Charter.Sol.Expr.ident $(strLit a)) (Charter.Sol.Expr.ident $idx)))]))
       off ← `(Charter.Sol.Expr.binOp .add $off $(← lenOf a))
+    for h : t in [0:trailing.size] do
+      let s := trailing[t].2
+      sol := sol.push (← `(Charter.Sol.Stmt.assign
+        (Charter.Sol.Expr.index $xs
+          (Charter.Sol.Expr.binOp .add $off (Charter.Sol.Expr.lit $(Syntax.mkNumLit (toString t)))))
+        (Charter.Sol.Expr.cast .uint256 $s)))
     return (← `(pure $lean), sol)
   else if k == ``fnR then
     let fn : Ident := ⟨rhs[0]⟩
@@ -457,8 +465,7 @@ partial def transStmt (c : Ctx) (stx : TSyntax `charter_stmt) :
   else if k == ``emitS then
     let ev : Ident := ⟨s[1]⟩
     let parts ← (exprArgs s[3]).mapM (transExpr c)
-    let data ← parts.foldlM (fun acc (l, _) => `($acc ++ Charter.AbiType.encode $l))
-      (← `(ByteArray.empty))
+    let data ← `(Charter.abiTuple [$(← parts.mapM fun (l, _) => `(Charter.AbiType.part $l)),*])
     return (#[(none, ← `(Charter.Contract.emit ⟨[], $data⟩))],
       #[← `(Charter.Sol.Stmt.emit $(strLit ev) $(← quoteList (parts.map (·.2))))])
   else if k == ``transferS then

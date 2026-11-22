@@ -67,7 +67,7 @@ contract DemoSol storage Storage errors Error
   function digest (r : Bytes32) (xs : List Bytes32) {
     let h : Bytes32 ← keccak encode(r)
     let m : UInt256 ← value (toWord(h) % 21888242871839275222246405745257275088548364400416034343698204186575808495617)
-    let words : (List UInt256) ← pack(r, m; xs)
+    let words : (List UInt256) ← pack(r, m; xs; m)
     let p : Point ← readAt points [m]
     emit Counted(p.x)
   }

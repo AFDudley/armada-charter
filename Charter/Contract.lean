@@ -110,12 +110,57 @@ def wordBytes (n : Nat) : ByteArray :=
 def wordValue (b : ByteArray) : Option Nat :=
   if b.size = 32 then some (b.data.foldl (fun acc x => acc * 256 + x.toNat) 0) else none
 
-/-- A type that crosses the ABI boundary: its Solidity type name, its encoding, and its
-decoding. Calldata is decoded once, at the edge, into these types (design record §4). -/
+/-- A type that crosses the ABI boundary: its Solidity type name, whether its ABI encoding is
+dynamic, its encoding, and its decoding. For a static type, `encode` gives the head words; for a
+dynamic type, it gives the tail that an offset points to (the Solidity ABI specification, "Formal
+Specification of the Encoding"). Calldata is decoded once, at the edge (design record §4). -/
 class AbiType (α : Type) where
   solidityName : String
+  dynamic : Bool := false
   encode : α → ByteArray
   decode : ByteArray → Option α
+
+/-- One part of a tuple: whether it is dynamic, and its encoding. -/
+def AbiType.part [AbiType α] (x : α) : Bool × ByteArray :=
+  (AbiType.dynamic α, AbiType.encode x)
+
+/-- The ABI encoding of a tuple: the heads (a static part, or the offset of a dynamic part's tail
+from the start of the tuple), then the tails of the dynamic parts, in order. `abi.encode(a, b)` is
+`abiTuple [part a, part b]`, and a struct is the tuple of its fields. -/
+def abiTuple (parts : List (Bool × ByteArray)) : ByteArray :=
+  let headSize := parts.foldl (fun n (dyn, enc) => n + if dyn then 32 else enc.size) 0
+  let (heads, tails) := parts.foldl (fun (heads, tails) (dyn, enc) =>
+    if dyn then (heads ++ wordBytes (headSize + tails.size), tails ++ enc)
+    else (heads ++ enc, tails)) (ByteArray.empty, ByteArray.empty)
+  heads ++ tails
+
+/-- The bytes, padded with zeros to a multiple of 32. -/
+def padTo32 (b : ByteArray) : ByteArray :=
+  b ++ ⟨Array.replicate ((32 - b.size % 32) % 32) 0⟩
+
+instance : AbiType ByteArray where
+  solidityName := "bytes"
+  dynamic := true
+  encode b := wordBytes b.size ++ padTo32 b
+  decode _ := none
+
+instance : AbiType String where
+  solidityName := "string"
+  dynamic := true
+  encode s := wordBytes s.toUTF8.size ++ padTo32 s.toUTF8
+  decode _ := none
+
+instance [AbiType α] : AbiType (List α) where
+  solidityName := s!"{AbiType.solidityName α}[]"
+  dynamic := true
+  encode xs := wordBytes xs.length ++ abiTuple (xs.map AbiType.part)
+  decode _ := none
+
+instance [AbiType α] : AbiType (FixedArray n α) where
+  solidityName := s!"{AbiType.solidityName α}[{n}]"
+  dynamic := AbiType.dynamic α
+  encode xs := abiTuple ((List.finRange n).map fun i => AbiType.part (xs.get i))
+  decode _ := none
 
 instance : AbiType (UIntN n) where
   solidityName := s!"uint{n}"
@@ -132,14 +177,15 @@ instance : AbiType Address where
   encode x := wordBytes x.val.val
   decode b := (wordValue b).bind fun n => if h : n < 2 ^ 160 then some ⟨⟨n, h⟩⟩ else none
 
-/-- A fixed-size array value given by its elements: Solidity `[a, b]`. Its ABI encoding is the
-elements' encodings, one after the other, the encoding of a static array. -/
+/-- A fixed-size array value given by its elements: Solidity `[a, b]`. Its ABI encoding is that
+of a fixed-size array of its elements. -/
 structure Static (α : Type) where
   elems : List α
 
 instance [AbiType α] : AbiType (Static α) where
   solidityName := s!"{AbiType.solidityName α}[]"
-  encode xs := xs.elems.foldl (fun acc x => acc ++ AbiType.encode x) ByteArray.empty
+  dynamic := AbiType.dynamic α
+  encode xs := abiTuple (xs.elems.map AbiType.part)
   decode _ := none
 
 instance : AbiType Bool where
