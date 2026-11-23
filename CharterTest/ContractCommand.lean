@@ -57,10 +57,11 @@ contract DemoSol storage Storage errors Error
   immutable admin : Address
   immutable hasher : Address
   immutable maxN : Nat
+  constant PRIME_Q : UInt256 := 21888242871839275222246405745257275088696311157297823662689037894645226208583
   event Counted (c : UInt256)
   function curve (p : Point) (ps : List Point) {
-    let x2 : UInt256 ← value mulmod(p.x, p.x, 21888242871839275222246405745257275088696311157297823662689037894645226208583)
-    let rhs : UInt256 ← value addmod(x2, 3, 21888242871839275222246405745257275088696311157297823662689037894645226208583)
+    let x2 : UInt256 ← value mulmod(p.x, p.x, PRIME_Q)
+    let rhs : UInt256 ← value addmod(x2, 3, PRIME_Q)
     let r2 : (FixedArray 2 UInt256) ← read pair
     let a1 : UInt256 ← value elem(r2, 1)
     let first : Point ← indexAt ps 0 tooMany

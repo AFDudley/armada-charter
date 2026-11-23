@@ -99,6 +99,7 @@ syntax "(" ident " : " term ")" : charter_binder
 
 declare_syntax_cat charter_decl (behavior := both)
 syntax (name := immD) &"immutable" ident " : " term:max : charter_decl
+syntax (name := constD) &"constant" ident " : " term:max " := " num : charter_decl
 syntax (name := eventD) &"event" ident charter_binder* : charter_decl
 syntax (name := fnD) (&"internal")? &"function" ident charter_binder* (" : " term:max)?
   " {" charter_stmt* "}" : charter_decl
@@ -206,6 +207,8 @@ structure Ctx where
   structs : IO.Ref StructTable
   /-- The libraries the contract declares (`library L fn …`); a `libcall` names one of them. -/
   libraries : Array Name
+  /-- The constants the contract declares (`constant N : T := n`): `C.N` in Lean. -/
+  constants : Array Name := #[]
 
 /-- The Lean name of an error constructor. -/
 def Ctx.err (c : Ctx) (e : Ident) : Ident := mkIdent (c.errors ++ e.getId)
@@ -213,9 +216,12 @@ def Ctx.err (c : Ctx) (e : Ident) : Ident := mkIdent (c.errors ++ e.getId)
 /-- The Lean name of a storage field projection. -/
 def Ctx.field (c : Ctx) (f : Ident) : Ident := mkIdent (c.storage ++ f.getId)
 
-/-- An identifier of an expression: an immutable reads from the `im` parameter. -/
+/-- An identifier of an expression: an immutable reads from the `im` parameter, and a constant is
+the definition `C.N`. -/
 def Ctx.ident (c : Ctx) (x : Ident) : Term :=
-  if c.immutables.contains x.getId then mkIdent (`im ++ x.getId) else x
+  if c.immutables.contains x.getId then mkIdent (`im ++ x.getId)
+  else if c.constants.contains x.getId then mkIdent (c.cname ++ x.getId)
+  else x
 
 def strLit (x : Ident) : Term := Syntax.mkStrLit x.getId.toString
 
@@ -680,11 +686,16 @@ def elabContract : CommandElab := fun stx => do
   let fieldText := String.join (imms.toList.map fun (x, ty) =>
     s!"  {x.getId} : {ty.raw.reprint.getD (toString ty.raw)}\n")
   elabCommandText s!"structure {ns ++ `Immutables} where\n{fieldText}"
+  -- The constants: one Lean definition each.
+  let consts : Array (Ident × Term × TSyntax `num) := decls.filterMap fun d =>
+    if d.getKind == ``constD then some (⟨d[1]⟩, ⟨d[3]⟩, ⟨d[5]⟩) else none
+  for (x, ty, n) in consts do
+    elabCommand (← `(def $(mkIdent (ns ++ x.getId)) : $ty := $n))
   let structs ← IO.mkRef ({} : StructTable)
   let libNames : Array Name := decls.filterMap fun d =>
     if d.getKind == ``libD then some d[1].getId else none
   let ctx : Ctx := { cname := ns, storage, errors, immutables := imms.map (·.1.getId), structs,
-                     libraries := libNames }
+                     libraries := libNames, constants := consts.map (·.1.getId) }
   let mut solFns : Array Term := #[]
   let mut known : Array (Name × Nat) := #[]
   let mut solEvents : Array Term := #[]
@@ -765,6 +776,9 @@ def elabContract : CommandElab := fun stx => do
     let immVars ← imms.mapM fun (x, ty) => do
       let sty ← quoteType (← elabSolType ctx ty)
       `(({ name := $(strLit x), ty := $sty, immutable := true } : Charter.Sol.StateVar))
+    let constVars ← consts.mapM fun (x, ty, n) => do
+      let sty ← quoteType (← elabSolType ctx ty)
+      `(({ name := $(strLit x), ty := $sty, value := some $n } : Charter.Sol.StateVar))
     let ctorParams ← imms.mapM fun (x, ty) => do
       quoteParam (x.getId.toString ++ "_") (← elabSolType ctx ty)
     let ctorAssigns ← imms.mapM fun (x, _) =>
@@ -788,7 +802,7 @@ def elabContract : CommandElab := fun stx => do
     let errList ← quoteList errDecls
     let eventList ← quoteList solEvents
     let structList ← quoteList structDecls
-    let varList ← quoteList (storageVars ++ immVars)
+    let varList ← quoteList (constVars ++ storageVars ++ immVars)
     let ctorParamList ← quoteList (ctorParams ++ ctorParamsExtra)
     let ctorBodyList ← quoteList (ctorAssigns ++ ctorBodyExtra)
     let enumList ← quoteList enumDecls

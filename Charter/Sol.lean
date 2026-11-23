@@ -128,11 +128,13 @@ structure EnumDecl where
   members : List String
   deriving Repr
 
-/-- A storage variable, or an immutable when `immutable` is true. -/
+/-- A storage variable; an immutable when `immutable` is true; a constant with value `value`
+when that is given. -/
 structure StateVar where
   name : String
   ty : SolType
   immutable : Bool := false
+  value : Option Nat := none
   deriving Repr
 
 /-- Whether a function is `external` or `internal`. -/
@@ -266,8 +268,11 @@ def Function.print (f : Function) : String :=
     ++ String.join (f.body.map (Stmt.print "        ")) ++ "    }\n"
 
 def StateVar.print (v : StateVar) : String :=
-  if v.immutable then s!"    {v.ty.print} internal immutable {v.name};\n"
-  else s!"    {v.ty.print} internal {v.name};\n"
+  match v.value with
+  | some n => s!"    {v.ty.print} internal constant {v.name} = {n};\n"
+  | none =>
+    if v.immutable then s!"    {v.ty.print} internal immutable {v.name};\n"
+    else s!"    {v.ty.print} internal {v.name};\n"
 
 /-- The source text of the contract file. -/
 def Contract.print (c : Contract) : String :=
