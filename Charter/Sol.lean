@@ -19,6 +19,7 @@ inductive SolType where
   | bool
   | bytes32
   | bytes
+  | string
   /-- `mapping(key => value)`. -/
   | mapping (key value : SolType)
   /-- `T[n]`. -/
@@ -90,6 +91,8 @@ inductive Stmt where
   | tokenCall (fn : String) (token : Expr) (args : List Expr) (err : String)
   /-- `(bool ok, bytes memory out) = target.call(data); if (!ok) revert E();`. -/
   | extCall (out : String) (target data : Expr) (err : String)
+  /-- `(bool ok, bytes memory out) = target.staticcall(data); if (!ok) revert E();`. -/
+  | staticCall (out : String) (target data : Expr) (err : String)
   /-- An expression statement, such as a call of an internal function. -/
   | exprStmt (e : Expr)
   /-- `return e;`. -/
@@ -117,6 +120,12 @@ structure EventDecl where
 structure StructDecl where
   name : String
   fields : List Param
+  deriving Repr
+
+/-- An enum, by its member names in order. -/
+structure EnumDecl where
+  name : String
+  members : List String
   deriving Repr
 
 /-- A storage variable, or an immutable when `immutable` is true. -/
@@ -162,11 +171,11 @@ structure LibraryDecl where
 structure Contract where
   name : String
   license : String
-  imports : List String := []
   interfaces : List InterfaceDecl := []
   libraries : List LibraryDecl := []
   errors : List ErrorDecl := []
   events : List EventDecl := []
+  enums : List EnumDecl := []
   structs : List StructDecl := []
   stateVars : List StateVar := []
   ctorParams : List Param := []
@@ -183,6 +192,7 @@ def SolType.print : SolType → String
   | .bool => "bool"
   | .bytes32 => "bytes32"
   | .bytes => "bytes"
+  | .string => "string"
   | .mapping k v => s!"mapping({k.print} => {v.print})"
   | .array e n => s!"{e.print}[{n}]"
   | .dynArray e => s!"{e.print}[]"
@@ -190,7 +200,7 @@ def SolType.print : SolType → String
 
 /-- Whether a value of the type needs a data location (`memory`) as a local or a parameter. -/
 def SolType.isReference : SolType → Bool
-  | .bytes | .array .. | .dynArray _ | .named _ => true
+  | .bytes | .string | .array .. | .dynArray _ | .named _ => true
   | _ => false
 
 /-- The type with its data location, for a local or a parameter. -/
@@ -238,6 +248,9 @@ partial def Stmt.print (ind : String) : Stmt → String
   | .extCall out tgt d e =>
     s!"{ind}(bool {out}Ok, bytes memory {out}) = {tgt.print}.call({d.print});\n"
       ++ s!"{ind}if (!{out}Ok) revert {e}();\n"
+  | .staticCall out tgt d e =>
+    s!"{ind}(bool {out}Ok, bytes memory {out}) = {tgt.print}.staticcall({d.print});\n"
+      ++ s!"{ind}if (!{out}Ok) revert {e}();\n"
   | .exprStmt e => s!"{ind}{e.print};\n"
   | .ret e => s!"{ind}return {e.print};\n"
 
@@ -258,8 +271,6 @@ def StateVar.print (v : StateVar) : String :=
 
 /-- The source text of the contract file. -/
 def Contract.print (c : Contract) : String :=
-  let imports := String.join (c.imports.map fun i => s!"import \"{i}\";\n")
-    ++ (if c.imports.isEmpty then "" else "\n")
   let ifaces := String.join (c.interfaces.map fun i =>
     s!"interface {i.name} \{\n" ++ String.join (i.functions.map fun (fn, ps) =>
       s!"    function {fn}({", ".intercalate (ps.map Param.print)}) external returns (bool);\n")
@@ -270,6 +281,8 @@ def Contract.print (c : Contract) : String :=
   let errors := String.join (c.errors.map fun e => s!"    error {e.name}();\n")
   let events := String.join (c.events.map fun e =>
     s!"    event {e.name}({", ".intercalate (e.params.map fun p => s!"{p.ty.print} {p.name}")});\n")
+  let enums := String.join (c.enums.map fun e =>
+    s!"    enum {e.name} \{ {", ".intercalate e.members} }\n")
   let structs := String.join (c.structs.map fun s =>
     s!"    struct {s.name} \{\n" ++ String.join (s.fields.map fun p => s!"        {p.ty.print} {p.name};\n")
       ++ "    }\n")
@@ -277,7 +290,7 @@ def Contract.print (c : Contract) : String :=
   let ctor := s!"    constructor({", ".intercalate (c.ctorParams.map Param.print)}) \{\n"
     ++ String.join (c.ctorBody.map (Stmt.print "        ")) ++ "    }\n"
   let fns := String.join (c.functions.map fun f => "\n" ++ f.print)
-  s!"// SPDX-License-Identifier: {c.license}\npragma solidity 0.8.31;\n\n{imports}{ifaces}{libs}"
-    ++ s!"contract {c.name} \{\n{errors}{events}{structs}{vars}\n{ctor}{fns}}\n"
+  s!"// SPDX-License-Identifier: {c.license}\npragma solidity 0.8.31;\n\n{ifaces}{libs}"
+    ++ s!"contract {c.name} \{\n{errors}{events}{enums}{structs}{vars}\n{ctor}{fns}}\n"
 
 end Charter.Sol

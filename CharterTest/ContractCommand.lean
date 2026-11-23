@@ -17,12 +17,22 @@ structure Ratio where
   num : UInt128
   den : UInt128
 
-/-- A struct that `CharterTest/Ext.sol` declares. -/
+/-- A point; the command emits its struct, and the precompile's output decodes into it. -/
 structure Point where
   x : UInt256
   y : UInt256
 
-/-- An enum that `CharterTest/Ext.sol` declares. -/
+instance : AbiType Point where
+  solidityName := "Point"
+  encode p := abiTuple [AbiType.part p.x, AbiType.part p.y]
+  decode b :=
+    if b.size = 64 then do
+      let x ← AbiType.decode (b.extract 0 32)
+      let y ← AbiType.decode (b.extract 32 64)
+      some ⟨x, y⟩
+    else none
+
+/-- An enum; the command emits it. -/
 inductive Kind where
   | a | b
 
@@ -34,6 +44,7 @@ structure Storage where
   ratio : Ratio
   points : Mapping UInt256 Point
   kind : Kind
+  pair : FixedArray 2 UInt256
 
 inductive Error where
   | bad | overflow | hasherFailed | tokenRejected | tooMany
@@ -42,13 +53,26 @@ end Demo
 
 open Demo in
 contract DemoSol storage Storage errors Error
-  uses "./Ext.sol"
-  external Point
-  external Kind
+  -- (no imports: every type comes from the Lean types)
   immutable admin : Address
   immutable hasher : Address
   immutable maxN : Nat
   event Counted (c : UInt256)
+  function curve (p : Point) (ps : List Point) {
+    let x2 : UInt256 ← value mulmod(p.x, p.x, 21888242871839275222246405745257275088696311157297823662689037894645226208583)
+    let rhs : UInt256 ← value addmod(x2, 3, 21888242871839275222246405745257275088696311157297823662689037894645226208583)
+    let r2 : (FixedArray 2 UInt256) ← read pair
+    let a1 : UInt256 ← value elem(r2, 1)
+    let first : Point ← indexAt ps 0 tooMany
+    fold acc : Point := first for q : Point in ps bound maxN tooMany {
+      let out : ByteArray ← staticcall addressLit(6) encode(acc.x, acc.y, q.x, q.y) hasherFailed
+      let sum : Point ← decode out hasherFailed
+      yield sum
+    }
+    emit Counted(acc.x)
+    emit Counted(rhs)
+    emit Counted(a1)
+  }
   library PoseidonT3 poseidon (input : FixedArray 2 Bytes32) : Bytes32
   internal function poseidon2 (a : Bytes32) (b : Bytes32) : Bytes32 {
     let h : Bytes32 ← libcall PoseidonT3 poseidon(array(a, b)) hasherFailed

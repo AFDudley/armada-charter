@@ -96,6 +96,19 @@ def Mapping.set [DecidableEq κ] (m : Mapping κ ν) (k : κ) (v : ν) : Mapping
 structure FixedArray (n : Nat) (α : Type) where
   get : Fin n → α
 
+/-- The address with number `n` (Solidity `address(n)`), such as a precompile's. -/
+def Address.ofNat (n : Nat) : Address :=
+  ⟨⟨n % 2 ^ 160, Nat.mod_lt _ (Nat.two_pow_pos 160)⟩⟩
+
+/-- `(a * b) mod m` with no overflow in between (Solidity `mulmod`). The emitted Solidity takes
+`mulmod` only with a nonzero literal modulus; here `m = 0` gives `0`. -/
+def mulmod (a b m : UInt256) : UInt256 :=
+  ⟨⟨(a.val.val * b.val.val) % m.val.val % 2 ^ 256, Nat.mod_lt _ (Nat.two_pow_pos 256)⟩⟩
+
+/-- `(a + b) mod m` with no overflow in between (Solidity `addmod`), as `mulmod`. -/
+def addmod (a b m : UInt256) : UInt256 :=
+  ⟨⟨(a.val.val + b.val.val) % m.val.val % 2 ^ 256, Nat.mod_lt _ (Nat.two_pow_pos 256)⟩⟩
+
 /-- Values that share one storage slot, read and written together. -/
 structure Packed (α : Type) where
   val : α
@@ -305,6 +318,20 @@ def forBounded (n bound : Nat) (e : ε) (body : Nat → Contract σ ε Unit) : C
   require (decide (n ≤ bound)) e
   (List.range n).forM body
 
+/-- Fold `body` over each index below `n`, from `init`, after a check that `n` is at most
+`bound` (design record §4). -/
+def foldBounded (n bound : Nat) (e : ε) (init : β) (body : Nat → β → Contract σ ε β) :
+    Contract σ ε β := do
+  require (decide (n ≤ bound)) e
+  (List.range n).foldlM (fun acc i => body i acc) init
+
+/-- The element at index `i`; revert with `e` when `i` is not below the length. -/
+def indexAt (xs : List α) (i : Nat) (e : ε) : Contract σ ε α :=
+  fun _ s =>
+    match xs[i]? with
+    | some a => .ok a s []
+    | none => .revert e
+
 /-- The caller of the current call (`msg.sender`). -/
 def caller : Contract σ ε Address :=
   fun env s => .ok env.caller s []
@@ -393,7 +420,7 @@ end Contract
 inductive Construct where
   | getField | setField | mapRead | mapWrite | require | emit | tokenCall | extCall | forBounded
   | caller | selfAddress | revert | addChecked | subChecked | mulChecked | divChecked | decode
-  | widen | narrow | libCall | keccak
+  | widen | narrow | libCall | keccak | staticCall | foldBounded | indexAt
   deriving DecidableEq, Repr
 
 /-- The Solidity text of each construct, with `$`-named holes that the emitter fills. -/
@@ -419,5 +446,8 @@ def Construct.toSolidity : Construct → String
   | .narrow => "if ($a > type($Type).max) revert $Error(); $x = $Type($a);"
   | .libCall => "$x = $Library.$fn($args);"
   | .keccak => "$x = keccak256($data);"
+  | .staticCall => "(bool ok, bytes memory $out) = $target.staticcall($data); if (!ok) revert $Error();"
+  | .foldBounded => "if ($n > $bound) revert $Error(); $T $acc = $init; for (uint256 i = 0; i < $n; ++i) { $body $acc = $next; }"
+  | .indexAt => "if ($i >= $xs.length) revert $Error(); $x = $xs[$i];"
 
 end Charter
