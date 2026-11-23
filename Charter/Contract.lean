@@ -113,6 +113,21 @@ def addmod (a b m : UInt256) : UInt256 :=
 structure Packed (α : Type) where
   val : α
 
+/-! ## The zero of storage
+
+A contract's storage starts with every slot zero. For each value and storage type, `default` is
+the value that zero storage holds: the number 0, the zero address, a mapping and a fixed array
+of zeros. A storage structure that derives `Inhabited` from these instances has the genesis
+storage as its `default`, so that a statement "from genesis" starts at `default`. An enum's first
+constructor (value 0) and the empty `String` and `Array` are also what zero storage holds. -/
+
+instance : Inhabited Address := ⟨⟨0⟩⟩
+instance : Inhabited (UIntN n) := ⟨⟨⟨0, Nat.two_pow_pos n⟩⟩⟩
+instance : Inhabited Bytes32 := ⟨⟨0⟩⟩
+instance [Inhabited ν] : Inhabited (Mapping κ ν) := ⟨⟨fun _ => default⟩⟩
+instance [Inhabited α] : Inhabited (FixedArray n α) := ⟨⟨fun _ => default⟩⟩
+instance [Inhabited α] : Inhabited (Packed α) := ⟨⟨default⟩⟩
+
 /-! ## ABI -/
 
 /-- The big-endian 32-byte form of `n mod 2^256`, the ABI head of a static value. -/
