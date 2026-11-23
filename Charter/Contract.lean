@@ -262,6 +262,18 @@ inductive Result (σ ε α : Type) where
   | ok (a : α) (s : σ) (logs : List Event)
   | revert (e : ε)
 
+/-- Whether the outcome is a success. On a closed term the kernel decides it
+(`decide +kernel`), which gives a call's success without stating its post-state. -/
+def Result.isOk : Result σ ε α → Bool
+  | .ok .. => true
+  | .revert _ => false
+
+theorem Result.exists_ok_of_isOk {r : Result σ ε α} (h : r.isOk = true) :
+    ∃ a s logs, r = .ok a s logs := by
+  cases r with
+  | ok a s logs => exact ⟨a, s, logs, rfl⟩
+  | revert e => simp [Result.isOk] at h
+
 /-- A contract function over storage `σ` with custom errors `ε` and result `α`. -/
 def Contract (σ ε α : Type) := Env → σ → Result σ ε α
 
