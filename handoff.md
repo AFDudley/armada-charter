@@ -1,6 +1,6 @@
 # Handoff: armada-charter
 
-State at `integrated` `8586ce5c` (2026-11-23).
+State at `integrated` `b266b504` (2026-11-23); the pool in the monorepo at `601eae6f`.
 
 ## What exists
 
@@ -37,21 +37,30 @@ The pool is `contract PoolSol` in the monorepo, `armada-sol/ArmadaSol/PoolContra
 - the Groth16 check of armada-poc `Snark.verify`, written in the contract language over the BN254
   precompiles `0x06`, `0x07`, `0x08`;
 - the real Poseidon libraries, linked at deploy;
-- `out/PoolSol.sol`, checked against the declaration by `ArmadaSol/Translate/OutCheck.lean`, and
-  `ArmadaSol/PoolInvariant.lean` (`ConcreteInv`, one step lemma per call with `sorry`).
+- `out/PoolSol.sol`, checked against the declaration by `ArmadaSol/Translate/OutCheck.lean`;
+- `ArmadaSol/PoolInvariant.lean`: `ConcreteInv`, one step lemma per call with `sorry`;
+- `ArmadaSol/Bytecode/Pool/`: the storage decoder by solc's layout, the deployed code (written by
+  `scripts/emit_pool_code.py`, linked and with immutables; equal to solc's own linking before the
+  metadata), and for each call a success and a revert statement over Jaune's `Exec`, with `sorry`;
+- `ArmadaSol/PoolGlue.lean`: `Glue` to armada-lean's `Pool.ContractState` and one refinement
+  statement per call, with `sorry`.
+
+Named assumptions, opaque until a proof needs their content: `ChainAgrees`, `Decoders.Faithful`,
+`VerifierAgrees`, `TransactCallGlue`.
 
 The module lists what is not deep yet: the frontier walk, the context checks other than the root, the
 unshield checks, the public outputs, duplicate nullifiers in one transaction, and the preimage registry.
 
 ## Next steps (stratum 6 of armada-laconic `labbook/2026-11-11-concrete-specification-design.md` §7)
 
-1. The rest of item 4: `Glue` (a decoder from `Bytes32` to armada-lean's `Term`, with the collision
-   assumptions as named hypotheses) and the two bytecode theorems for each function (a decoder from
-   EVM storage to `Storage`, as `armada-sol/ArmadaSol/Bytecode/FeePool/Decode.lean` does). "The
-   equality with `Pool.apply`" belongs to the `machine` command (armada-laconic
+1. Item 5: deploy `out/PoolSol.sol` on the fixturenet (the laconic-so stack in armada-nitro; it
+   clones armada-poc at `db15af17`, `env/sources.lock.json`) with the production deploy: compile it
+   with the standard-JSON input of `scripts/emit_pool_code.py`, link the Poseidon contracts that the
+   `armada` reconciler module records, and pass the verifying keys of armada-circuits to the
+   constructor. Then one scenario per call, with verdict lines. Proofs come from Armada's SDK
+   (`lib/sdk/prover`). A real `transact` proof proves membership in the real Merkle tree, and the
+   shallow `insertLeaf` does not build it, so that scenario's expected verdict is FAIL at
+   `unknownRoot` until the frontier walk is real. The armada-nitro contracts are not a source
+   (README, "Why").
+2. "The equality with `Pool.apply`" belongs to the `machine` command (armada-laconic
    `labbook/2026-11-20-temper-and-the-dsl.md` §3.2).
-2. Item 5: deploy `out/PoolSol.sol` on the fixturenet (the laconic-so stack in armada-nitro) with the
-   production deploy, linked to the Poseidon contracts that armada-poc `scripts/deploy_privacy_pool.ts`
-   deploys, with the verifying keys of armada-circuits, and run one scenario per call with real
-   proofs. The armada-nitro contracts are not a source (README, "Why").
-3. A constant declaration in the command, so that a modulus such as `PRIME_Q` is named once.
