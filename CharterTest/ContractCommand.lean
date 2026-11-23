@@ -138,3 +138,6 @@ example : DemoSol.Immutables → Address → UInt256 → List Bytes32 →
 example : DemoSol.Immutables → UInt128 → UInt128 → Contract Demo.Storage Demo.Error Unit :=
   DemoSol.setRatio
 example : Charter.Sol.Contract := DemoSol.sol
+
+-- `solc --hashes` on the printed file gives `74bba1bc: curve((uint256,uint256),(uint256,uint256)[])`.
+#guard DemoSol.sol.signature "curve" == some "curve((uint256,uint256),(uint256,uint256)[])"

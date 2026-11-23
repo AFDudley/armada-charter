@@ -293,4 +293,33 @@ def Contract.print (c : Contract) : String :=
   s!"// SPDX-License-Identifier: {c.license}\npragma solidity 0.8.31;\n\n{ifaces}{libs}"
     ++ s!"contract {c.name} \{\n{errors}{events}{enums}{structs}{vars}\n{ctor}{fns}}\n"
 
+/-! ## ABI signatures -/
+
+/-- The canonical ABI type of a Solidity type of the contract (the Solidity ABI specification,
+"Function Selector"): a struct is the tuple of its fields' types and an enum is `uint8`. A
+mapping has no ABI type. -/
+partial def Contract.canonical (c : Contract) : SolType → String
+  | .uint256 => "uint256"
+  | .uint bits => s!"uint{bits}"
+  | .address => "address"
+  | .bool => "bool"
+  | .bytes32 => "bytes32"
+  | .bytes => "bytes"
+  | .string => "string"
+  | .mapping .. => "mapping"
+  | .array e n => s!"{c.canonical e}[{n}]"
+  | .dynArray e => s!"{c.canonical e}[]"
+  | .named n =>
+    if c.enums.any (·.name == n) then "uint8"
+    else match c.structs.find? (·.name == n) with
+      | some s => "(" ++ ",".intercalate (s.fields.map fun p => c.canonical p.ty) ++ ")"
+      | none => n
+
+/-- The canonical signature `f(T₁,…)` of a function, whose keccak gives its selector; `none` when
+the contract has no function of that name. Two contracts with the same signature for a function
+have the same selector for it. -/
+def Contract.signature (c : Contract) (fn : String) : Option String :=
+  (c.functions.find? (·.name == fn)).map fun f =>
+    s!"{fn}({",".intercalate (f.params.map fun p => c.canonical p.ty)})"
+
 end Charter.Sol
