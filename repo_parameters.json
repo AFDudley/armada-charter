@@ -6,5 +6,6 @@
   },
   "commit_trailer_categories": ["hygiene", "refactor", "docs", "infrastructure", "pebble-filing"],
   "gate_commands": {},
-  "deploy_surfaces": {}
+  "deploy_surfaces": {},
+  "environment_command": ["lake", "build"]
 }
