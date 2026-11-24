@@ -1,6 +1,6 @@
 # Handoff: armada-charter
 
-State at `integrated` `b266b504` (2026-11-23); the pool in the monorepo at `601eae6f`.
+State at `integrated` `2e4da3f5` (2026-11-24); the pool in the monorepo at `5e875de1`.
 
 ## What exists
 
@@ -51,16 +51,34 @@ Named assumptions, opaque until a proof needs their content: `ChainAgrees`, `Dec
 The module lists what is not deep yet: the frontier walk, the context checks other than the root, the
 unshield checks, the public outputs, duplicate nullifiers in one transaction, and the preimage registry.
 
-## Next steps (stratum 6 of armada-laconic `labbook/2026-11-11-concrete-specification-design.md` §7)
+## Since 2026-11-23
 
-1. Item 5: deploy `out/PoolSol.sol` on the fixturenet (the laconic-so stack in armada-nitro; it
-   clones armada-poc at `db15af17`, `env/sources.lock.json`) with the production deploy: compile it
-   with the standard-JSON input of `scripts/emit_pool_code.py`, link the Poseidon contracts that the
-   `armada` reconciler module records, and pass the verifying keys of armada-circuits to the
-   constructor. Then one scenario per call, with verdict lines. Proofs come from Armada's SDK
-   (`lib/sdk/prover`). A real `transact` proof proves membership in the real Merkle tree, and the
-   shallow `insertLeaf` does not build it, so that scenario's expected verdict is FAIL at
-   `unknownRoot` until the frontier walk is real. The armada-nitro contracts are not a source
-   (README, "Why").
-2. "The equality with `Pool.apply`" belongs to the `machine` command (armada-laconic
+- Item 5 of stratum 6 is done: PoolSol runs on the fixturenet (armada-nitro `env/armada-sol`), and the
+  monorepo `handoff.md` records the four verdict lines.
+- The work that armada-nitro needs from the pool is armada-laconic `labbook/2026-11-24-pool-for-nitro.md`;
+  its rules are monorepo `docs/plan.md` section F and this repository's `docs/plan.md` C1.
+- C1 is merged (pebble `arm-f96`, `1a99d5c`): `forRange`, `foldRange`, `arrRead`, `arrWrite`,
+  `FixedArray.set`, the conditional expression `Sol.Expr.cond`, their surface forms, and
+  `CharterTest/WalkForms.lean`.
+- The grading environment now works for an oracle that runs a Lean executable:
+  `repo_parameters.json` declares `environment_command` and `oracle_toolchain`; the gate image has
+  the glibc loader at `/lib64` (Lean names it as the interpreter of every executable it links); and
+  `scripts/decls.sh` builds MODULE before the report, because the gate container holds the tree with
+  no build output. exophial grades behavior oracles inside the gate image
+  (`completion.run_spec_in_container`), not on the host: check a spec there, not with a host run.
+
+## Working in this repository
+
+- A worker container here has no `git` (exophial `exo-21cc`), so a dispatched worker exits 127.
+  Until that is fixed: implement on the pebble's `worker/<id>` branch in a `.scratch/` worktree, then
+  run `exophial pebble grade-kept <id>` with `XDG_RUNTIME_DIR=/run/user/1001` and `~/.elan/bin` on
+  `PATH`. It grades the branch against the pebble's spec in the gate image and merges on a pass.
+
+## Next steps
+
+1. Monorepo F2 (`evm-c76`): the frontier walk with these forms, after F1 (`evm-175`) merges and the
+   subtree sync carries this repository into `armada-charter/`.
+2. An `Option` type for the parsed calldata (labbook `2026-11-24-pool-for-nitro.md` §2.3, decision
+   D-b), when the operator rules.
+3. "The equality with `Pool.apply`" belongs to the `machine` command (armada-laconic
    `labbook/2026-11-20-temper-and-the-dsl.md` §3.2).

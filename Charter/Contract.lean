@@ -96,6 +96,10 @@ def Mapping.set [DecidableEq κ] (m : Mapping κ ν) (k : κ) (v : ν) : Mapping
 structure FixedArray (n : Nat) (α : Type) where
   get : Fin n → α
 
+/-- The array after one write at index `i` (Solidity `a[i] = v`). -/
+def FixedArray.set (a : FixedArray n α) (i : Fin n) (v : α) : FixedArray n α :=
+  ⟨fun i' => if i' = i then v else a.get i'⟩
+
 /-- The address with number `n` (Solidity `address(n)`), such as a precompile's. -/
 def Address.ofNat (n : Nat) : Address :=
   ⟨⟨n % 2 ^ 160, Nat.mod_lt _ (Nat.two_pow_pos 160)⟩⟩
@@ -352,12 +356,32 @@ def foldBounded (n bound : Nat) (e : ε) (init : β) (body : Nat → β → Cont
   require (decide (n ≤ bound)) e
   (List.range n).foldlM (fun acc i => body i acc) init
 
+/-- Run `body` for each index below the literal count `n`, with no bound check (design record
+§4: a loop whose count is a Lean literal needs no runtime check). -/
+def forRange (n : Nat) (body : Nat → Contract σ ε Unit) : Contract σ ε Unit :=
+  (List.range n).forM body
+
+/-- Fold `body` over each index below the literal count `n`, from `init`, with no bound check. -/
+def foldRange (n : Nat) (init : β) (body : Nat → β → Contract σ ε β) : Contract σ ε β :=
+  (List.range n).foldlM (fun acc i => body i acc) init
+
 /-- The element at index `i`; revert with `e` when `i` is not below the length. -/
 def indexAt (xs : List α) (i : Nat) (e : ε) : Contract σ ε α :=
   fun _ s =>
     match xs[i]? with
     | some a => .ok a s []
     | none => .revert e
+
+/-- The element at index `k` of a storage `FixedArray`; revert with `e` when `k` is not below
+the array's length. -/
+def arrRead (field : σ → FixedArray n α) (k : Nat) (e : ε) : Contract σ ε α :=
+  fun _ s => if h : k < n then .ok ((field s).get ⟨k, h⟩) s [] else .revert e
+
+/-- Write the element at index `k` of a storage `FixedArray`; revert with `e` when `k` is not
+below the array's length. -/
+def arrWrite (field : σ → FixedArray n α) (set : FixedArray n α → σ → σ) (k : Nat) (v : α)
+    (e : ε) : Contract σ ε Unit :=
+  fun _ s => if h : k < n then .ok () (set ((field s).set ⟨k, h⟩ v) s) [] else .revert e
 
 /-- The caller of the current call (`msg.sender`). -/
 def caller : Contract σ ε Address :=
@@ -439,6 +463,13 @@ theorem forBounded_bound (n bound : Nat) (e : ε) (body : Nat → Contract σ ε
     forBounded n bound e body env s = .revert e := by
   sorry
 
+theorem arrWrite_arrRead (field : σ → FixedArray n α) (set : FixedArray n α → σ → σ)
+    (hfield : ∀ a s, field (set a s) = a) (k : Nat) (v : α) (e : ε) (h : k < n)
+    (env : Env) (s : σ) :
+    ((arrWrite field set k v e >>= fun _ => arrRead field k e) : Contract σ ε α) env s
+      = .ok v (set ((field s).set ⟨k, h⟩ v) s) [] := by
+  sorry
+
 end Contract
 
 /-! ## Solidity forms -/
@@ -448,6 +479,7 @@ inductive Construct where
   | getField | setField | mapRead | mapWrite | require | emit | tokenCall | extCall | forBounded
   | caller | selfAddress | revert | addChecked | subChecked | mulChecked | divChecked | decode
   | widen | narrow | libCall | keccak | staticCall | foldBounded | indexAt
+  | forRange | foldRange | arrRead | arrWrite
   deriving DecidableEq, Repr
 
 /-- The Solidity text of each construct, with `$`-named holes that the emitter fills. -/
@@ -476,5 +508,9 @@ def Construct.toSolidity : Construct → String
   | .staticCall => "(bool ok, bytes memory $out) = $target.staticcall($data); if (!ok) revert $Error();"
   | .foldBounded => "if ($n > $bound) revert $Error(); $T $acc = $init; for (uint256 i = 0; i < $n; ++i) { $body $acc = $next; }"
   | .indexAt => "if ($i >= $xs.length) revert $Error(); $x = $xs[$i];"
+  | .forRange => "for (uint256 i = 0; i < $n; ++i) { $body }"
+  | .foldRange => "$T $acc = $init; for (uint256 i = 0; i < $n; ++i) { $body $acc = $next; }"
+  | .arrRead => "if (!($k < $n)) revert $Error(); $x = $arr[$k];"
+  | .arrWrite => "if (!($k < $n)) revert $Error(); $arr[$k] = $x;"
 
 end Charter

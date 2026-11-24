@@ -6,7 +6,9 @@
                  (lean, lake, leanc), with no elan (D11): lean-toolchain names this
                  version
     fhsLayer     /usr/bin/env, for the `#!/usr/bin/env bash` shebang of
-                 .exophial/gate/gate.sh, and /tmp
+                 .exophial/gate/gate.sh; /lib64/ld-linux-x86-64.so.2, the loader
+                 that Lean names as the interpreter of every executable it links
+                 (`lake exe decls`, the oracle entrypoint); and /tmp
     per commit   the judged tree, at /gate
 
   lake-manifest.json has no dependency, so the gate's build fetches nothing.
@@ -38,8 +40,9 @@ let
   toolsLayer = n2c.buildLayer { copyToRoot = [ toolsEnv ]; };
 
   fhsRoot = pkgs.runCommand "armada-charter-gate-fhs-root" { } ''
-    mkdir -p $out/usr/bin $out/tmp
+    mkdir -p $out/usr/bin $out/tmp $out/lib64
     ln -s ${pkgs.coreutils}/bin/env $out/usr/bin/env
+    ln -s ${pkgs.glibc}/lib/ld-linux-x86-64.so.2 $out/lib64/ld-linux-x86-64.so.2
   '';
   fhsLayer = n2c.buildLayer {
     copyToRoot = [ fhsRoot ];

@@ -6,5 +6,35 @@
   },
   "commit_trailer_categories": ["hygiene", "refactor", "docs", "infrastructure", "pebble-filing"],
   "gate_commands": {},
-  "deploy_surfaces": {}
+  "deploy_surfaces": {},
+  "environment_command": ["lake", "build"],
+  "oracle_toolchain": [
+      {
+          "name": "lake",
+          "check": "lake --version",
+          "version_cmd": "lake --version",
+          "purpose": "Builds Charter and CharterTest and runs scripts/decls.sh (lake exe decls); the elan proxy selects the toolchain in lean-toolchain.",
+          "install": "Install elan (https://github.com/leanprover/elan); elan installs the pinned toolchain on first use.",
+          "required": true,
+          "group": "core"
+      },
+      {
+          "name": "lean",
+          "check": "lean --version",
+          "version_cmd": "lean --version",
+          "purpose": "Elaborates the Lean sources that scripts/decls.sh imports.",
+          "install": "Install elan (https://github.com/leanprover/elan).",
+          "required": true,
+          "group": "core"
+      },
+      {
+          "name": "elan",
+          "check": "elan --version",
+          "version_cmd": "elan --version",
+          "purpose": "Resolves the pinned toolchain leanprover/lean4:v4.35.0.",
+          "install": "https://github.com/leanprover/elan",
+          "required": true,
+          "group": "core"
+      }
+  ]
 }
