@@ -67,6 +67,8 @@ inductive Expr where
   | arrayLit (elems : List Expr)
   /-- `new T[](n)`: a memory array of `n` elements. -/
   | newArray (elem : SolType) (n : Expr)
+  /-- `(c ? a : b)`: a conditional expression. -/
+  | cond (c a b : Expr)
   deriving Repr, Inhabited
 
 /-- A statement. -/
@@ -232,6 +234,7 @@ partial def Expr.print : Expr → String
   | .cast t e => s!"{t.print}({e.print})"
   | .arrayLit es => s!"[{", ".intercalate (es.map Expr.print)}]"
   | .newArray t n => s!"new {t.print}[]({n.print})"
+  | .cond c a b => s!"({c.print} ? {a.print} : {b.print})"
 
 partial def Stmt.print (ind : String) : Stmt → String
   | .decl t n v => s!"{ind}{t.printLocal} {n} = {v.print};\n"

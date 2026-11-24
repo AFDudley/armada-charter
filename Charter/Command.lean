@@ -41,6 +41,7 @@ syntax:35 charter_expr:36 " && " charter_expr:35 : charter_expr
 syntax:30 charter_expr:31 " || " charter_expr:30 : charter_expr
 syntax:70 charter_expr:71 " % " charter_expr:71 : charter_expr
 syntax:65 charter_expr:65 " + " charter_expr:66 : charter_expr
+syntax:20 (name := condE) charter_expr:21 " ? " charter_expr:21 " : " charter_expr:20 : charter_expr
 syntax:max (name := addrLitE) &"addressLit" "(" num ")" : charter_expr
 syntax:max (name := elemE) &"elem" "(" charter_expr "," num ")" : charter_expr
 syntax:max (name := mulmodE) &"mulmod" "(" charter_expr "," charter_expr "," charter_expr ")" : charter_expr
@@ -67,6 +68,7 @@ syntax (name := divR) &"divChecked" charter_expr:max charter_expr:max ident : ch
 syntax (name := callR) &"call" charter_expr:max charter_expr:max ident : charter_rhs
 syntax (name := staticR) &"staticcall" charter_expr:max charter_expr:max ident : charter_rhs
 syntax (name := indexR) &"indexAt" ident charter_expr:max ident : charter_rhs
+syntax (name := arrReadR) &"arrRead" ident charter_expr:max ident : charter_rhs
 syntax (name := decodeR) &"decode" charter_expr:max ident : charter_rhs
 syntax (name := valueR) &"value" charter_expr:max : charter_rhs
 syntax (name := widenR) &"widen" charter_expr:max : charter_rhs
@@ -80,6 +82,7 @@ declare_syntax_cat charter_stmt (behavior := both)
 syntax "let " ident " : " term:max " ← " charter_rhs : charter_stmt
 syntax (name := writeS) &"write" ident charter_expr:max : charter_stmt
 syntax (name := writeAtS) &"writeAt" ident charter_key+ " := " charter_expr:max : charter_stmt
+syntax (name := arrWriteS) &"arrWrite" ident charter_expr:max " := " charter_expr:max ident : charter_stmt
 syntax (name := requireS) &"require" charter_expr:max ident : charter_stmt
 syntax (name := revertS) &"revert" ident : charter_stmt
 syntax (name := emitS) &"emit" ident "(" charter_expr,* ")" : charter_stmt
@@ -89,6 +92,9 @@ syntax (name := forS) "for " ident " : " term:max " in " ident &"bound" charter_
   " {" charter_stmt* "}" : charter_stmt
 syntax (name := foldS) "fold " ident " : " term:max " := " charter_expr:max " for " ident " : " term:max
   " in " ident &"bound" charter_expr:max ident " {" charter_stmt* "}" : charter_stmt
+syntax (name := forRangeS) &"forRange" ident " in " num " {" charter_stmt* "}" : charter_stmt
+syntax (name := foldRangeS) &"foldRange" ident " : " term:max " := " charter_expr:max
+  " for " ident " in " num " {" charter_stmt* "}" : charter_stmt
 syntax (name := yieldS) &"yield" charter_expr:max : charter_stmt
 syntax "if " charter_expr " {" charter_stmt* "}" : charter_stmt
 syntax "return " charter_expr:max : charter_stmt
@@ -295,6 +301,11 @@ partial def transExpr (c : Ctx) (stx : TSyntax `charter_expr) : TermElabM (Term 
     let args := parts.map (·.1)
     return (← `((⟨$args,*⟩ : $s)),
       ← `(Charter.Sol.Expr.structLit $(strLit s) $(← quoteList (parts.map (·.2)))))
+  if stx.raw.getKind == ``condE then
+    let (lc, sc) ← transExpr c ⟨stx.raw[0]⟩
+    let (la, sa) ← transExpr c ⟨stx.raw[2]⟩
+    let (lb, sb) ← transExpr c ⟨stx.raw[4]⟩
+    return (← `(if $lc then $la else $lb), ← `(Charter.Sol.Expr.cond $sc $sa $sb))
   match stx with
   | `(charter_expr| $x:ident) =>
     return (c.ident x, ← `(Charter.Sol.Expr.ident $(strLit x)))
@@ -407,6 +418,14 @@ def transRhs (c : Ctx) (x : Ident) (ty : Term) (rhs₀ : Syntax) :
       #[← `(Charter.Sol.Stmt.requireErr (Charter.Sol.Expr.binOp .lt $si
             (Charter.Sol.Expr.ident $(Syntax.mkStrLit s!"{xsId.getId}.length"))) $(strLit e)),
         ← decl (← `(Charter.Sol.Expr.index $xsSol $si))])
+  else if k == ``arrReadR then
+    let f : Ident := ⟨rhs[1]⟩
+    let (li, si) ← transExpr c ⟨rhs[2]⟩
+    let e : Ident := ⟨rhs[3]⟩
+    let lenIdent ← `(Charter.Sol.Expr.ident $(Syntax.mkStrLit s!"{f.getId}.length"))
+    return (← `(Charter.Contract.arrRead $(c.field f) (Charter.Word.toNat $li) $(c.err e)),
+      #[← `(Charter.Sol.Stmt.requireErr (Charter.Sol.Expr.binOp .lt $si $lenIdent) $(strLit e)),
+        ← decl (← `(Charter.Sol.Expr.index (Charter.Sol.Expr.ident $(strLit f)) $si))])
   else if k == ``decodeR then
     let (ld, sd) ← transExpr c ⟨rhs[1]⟩
     let e : Ident := ⟨rhs[2]⟩
@@ -518,6 +537,18 @@ partial def transStmt (c : Ctx) (stx : TSyntax `charter_stmt) :
             Charter.Contract.mapWrite $(c.field f) $setter $k₁ (Charter.Mapping.set m $k₂ $lv))
       | _ => throwErrorAt f "contract: writeAt takes one or two keys"
     return (#[(none, lean)], #[← `(Charter.Sol.Stmt.assign $(← solIndex f ks) $sv)])
+  else if k == ``arrWriteS then
+    let f : Ident := ⟨s[1]⟩
+    let (li, si) ← transExpr c ⟨s[2]⟩
+    let (lv, sv) ← transExpr c ⟨s[4]⟩
+    let e : Ident := ⟨s[5]⟩
+    let setter ← `(fun a (s : $(mkIdent c.storage)) => { s with $f:ident := a })
+    let lenIdent ← `(Charter.Sol.Expr.ident $(Syntax.mkStrLit s!"{f.getId}.length"))
+    return (#[(none, ← `(Charter.Contract.arrWrite $(c.field f) $setter
+        (Charter.Word.toNat $li) $lv $(c.err e)))],
+      #[← `(Charter.Sol.Stmt.requireErr (Charter.Sol.Expr.binOp .lt $si $lenIdent) $(strLit e)),
+        ← `(Charter.Sol.Stmt.assign
+          (Charter.Sol.Expr.index (Charter.Sol.Expr.ident $(strLit f)) $si) $sv)])
   else if k == ``requireS then
     let (lc, sc) ← transExpr c ⟨s[1]⟩
     let e : Ident := ⟨s[2]⟩
@@ -601,6 +632,54 @@ partial def transStmt (c : Ctx) (stx : TSyntax `charter_stmt) :
         ← `(Charter.Sol.Stmt.requireErr (Charter.Sol.Expr.binOp .le $len $sb) $(strLit e)),
         ← `(Charter.Sol.Stmt.forLoop $(strLit idx) $len
             ($elem :: ($(← quoteList solBody) ++ [$update])))])
+  else if k == ``forRangeS then
+    -- forRange i in n { body }: a loop of the literal count n, with i : UInt256 in the body.
+    let x : Ident := ⟨s[1]⟩
+    let nTok : TSyntax `num := ⟨s[3]⟩
+    let (leanBody, solBody) ← transBlock c (s[5].getArgs.map (⟨·⟩))
+    let bodyTerm ← foldSteps leanBody
+    let idx := mkIdent (x.getId.appendAfter "Index")
+    let lean ← `(Charter.Contract.forRange $nTok fun $idx =>
+        match Charter.Word.ofNat? (α := Charter.UInt256) $idx with
+        | some ($x : Charter.UInt256) => $bodyTerm
+        | none => pure ())
+    let nSol ← `(Charter.Sol.Expr.lit $nTok)
+    let sty ← quoteType .uint256
+    let elem ← `(Charter.Sol.Stmt.decl $sty $(strLit x) (Charter.Sol.Expr.ident $(strLit idx)))
+    return (#[(none, lean)],
+      #[← `(Charter.Sol.Stmt.forLoop $(strLit idx) $nSol ($elem :: $(← quoteList solBody)))])
+  else if k == ``foldRangeS then
+    -- foldRange acc : T := init for i in n { body; yield v }: a fold of the literal count n,
+    -- with i : UInt256 in the body.
+    let acc : Ident := ⟨s[1]⟩
+    let accTy : Term := ⟨s[3]⟩
+    let (linit, sinit) ← transExpr c ⟨s[5]⟩
+    let x : Ident := ⟨s[7]⟩
+    let nTok : TSyntax `num := ⟨s[9]⟩
+    let stmts := s[11].getArgs
+    let some last := stmts.back? | throwErrorAt s "contract: a foldRange body ends with `yield e`"
+    unless (unchoice last).getKind == ``yieldS do
+      throwErrorAt last "contract: a foldRange body ends with `yield e`"
+    let (ly, sy) ← transExpr c ⟨(unchoice last)[1]⟩
+    let inner := stmts.pop
+    let (leanBody, solBody) ← if inner.isEmpty then pure (#[], #[])
+      else transBlock c (inner.map (⟨·⟩))
+    let bodyTerm ← foldSteps (leanBody.push (none, ← `(pure $ly)))
+    let accSty ← quoteType (← elabSolType c accTy)
+    let sty ← quoteType .uint256
+    let idx := mkIdent (x.getId.appendAfter "Index")
+    let lean ← `(Charter.Contract.foldRange $nTok $linit
+        fun $idx ($acc : $accTy) =>
+          match Charter.Word.ofNat? (α := Charter.UInt256) $idx with
+          | some ($x : Charter.UInt256) => $bodyTerm
+          | none => pure $acc)
+    let nSol ← `(Charter.Sol.Expr.lit $nTok)
+    let elem ← `(Charter.Sol.Stmt.decl $sty $(strLit x) (Charter.Sol.Expr.ident $(strLit idx)))
+    let update ← `(Charter.Sol.Stmt.assign (Charter.Sol.Expr.ident $(strLit acc)) $sy)
+    return (#[(some (acc, accTy), lean)],
+      #[← `(Charter.Sol.Stmt.decl $accSty $(strLit acc) $sinit),
+        ← `(Charter.Sol.Stmt.forLoop $(strLit idx) $nSol
+            ($elem :: ($(← quoteList solBody) ++ [$update])))])
   else if k == ``callS then
     let fn : Ident := ⟨s[0]⟩
     let parts ← (exprArgs s[2]).mapM (transExpr c)
@@ -649,8 +728,9 @@ partial def mutLevel (imms : Array Name) (known : Array (Name × Nat)) (s₀ : S
   let s := unchoice s₀
   let k := s.getKind
   let here : Nat :=
-    if k == ``writeS || k == ``writeAtS || k == ``emitS || k == ``transferS || k == ``callR then 2
-    else if k == ``readR || k == ``readAtR || k == ``callerR || k == ``selfR then 1
+    if k == ``writeS || k == ``writeAtS || k == ``emitS || k == ``transferS || k == ``callR
+        || k == ``arrWriteS then 2
+    else if k == ``readR || k == ``readAtR || k == ``callerR || k == ``selfR || k == ``arrReadR then 1
     else if k == ``fnR || k == ``callS then
       ((known.find? (·.1 == s[0].getId)).map (·.2)).getD 2
     else if s.isIdent && imms.contains s.getId then 1
