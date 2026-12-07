@@ -61,6 +61,8 @@ syntax (name := readR) &"read" ident : charter_rhs
 syntax (name := readAtR) &"readAt" ident charter_key+ : charter_rhs
 syntax (name := callerR) &"caller" : charter_rhs
 syntax (name := selfR) &"selfAddress" : charter_rhs
+syntax (name := chainIdR) &"chainId" : charter_rhs
+syntax (name := timestampR) &"timestamp" : charter_rhs
 syntax (name := addR) &"addChecked" charter_expr:max charter_expr:max ident : charter_rhs
 syntax (name := subR) &"subChecked" charter_expr:max charter_expr:max ident : charter_rhs
 syntax (name := mulR) &"mulChecked" charter_expr:max charter_expr:max ident : charter_rhs
@@ -141,6 +143,7 @@ partial def solType (structs : IO.Ref StructTable) (ty : Expr) : MetaM Sol.SolTy
       | throwError "contract: the width of a UIntN must be a literal: {args[0]!}"
     return if n == 256 then .uint256 else .uint n
   | some ``Charter.Bytes32 => return .bytes32
+  | some ``Charter.Bytes4 => return .bytes4
   | some ``Charter.Address => return .address
   | some ``Bool => return .bool
   | some ``Nat => return .uint256
@@ -190,6 +193,7 @@ partial def quoteType : Sol.SolType → TermElabM Term
   | .address => `(Charter.Sol.SolType.address)
   | .bool => `(Charter.Sol.SolType.bool)
   | .bytes32 => `(Charter.Sol.SolType.bytes32)
+  | .bytes4 => `(Charter.Sol.SolType.bytes4)
   | .bytes => `(Charter.Sol.SolType.bytes)
   | .string => `(Charter.Sol.SolType.string)
   | .mapping k v => do `(Charter.Sol.SolType.mapping $(← quoteType k) $(← quoteType v))
@@ -374,6 +378,10 @@ def transRhs (c : Ctx) (x : Ident) (ty : Term) (rhs₀ : Syntax) :
     return (← `(Charter.Contract.caller), #[← decl (← `(Charter.Sol.Expr.msgSender))])
   else if k == ``selfR then
     return (← `(Charter.Contract.selfAddress), #[← decl (← `(Charter.Sol.Expr.addressThis))])
+  else if k == ``chainIdR then
+    return (← `(Charter.Contract.chainId), #[← decl (← `(Charter.Sol.Expr.chainId))])
+  else if k == ``timestampR then
+    return (← `(Charter.Contract.timestamp), #[← decl (← `(Charter.Sol.Expr.timestamp))])
   else if k == ``addR then
     let ((la, sa), (lb, sb), e) ← arith c rhs
     return (← `(Charter.Contract.addChecked $la $lb $(c.err e)),
@@ -721,16 +729,18 @@ end
 
 /-- The Solidity mutability that a statement needs: 0 for `pure`, 1 for `view`, 2 for a state
 change. A write, an event, a token call and an external call change state; a storage read,
-`caller`, `selfAddress`, a static call and a reference to an immutable read it; a library call is
-`pure` (a declared library's stub is `public pure`); an internal call needs what the callee needs
-(`known`, the functions declared before it), and an unknown callee changes state. -/
+`caller`, `selfAddress`, `chainId`, `timestamp`, a static call and a reference to an immutable
+read it; a library call is `pure` (a declared library's stub is `public pure`); an internal call
+needs what the callee needs (`known`, the functions declared before it), and an unknown callee
+changes state. -/
 partial def mutLevel (imms : Array Name) (known : Array (Name × Nat)) (s₀ : Syntax) : Nat :=
   let s := unchoice s₀
   let k := s.getKind
   let here : Nat :=
     if k == ``writeS || k == ``writeAtS || k == ``emitS || k == ``transferS || k == ``callR
         || k == ``arrWriteS then 2
-    else if k == ``readR || k == ``readAtR || k == ``callerR || k == ``selfR || k == ``arrReadR then 1
+    else if k == ``readR || k == ``readAtR || k == ``callerR || k == ``selfR || k == ``arrReadR
+        || k == ``chainIdR || k == ``timestampR then 1
     else if k == ``fnR || k == ``callS then
       ((known.find? (·.1 == s[0].getId)).map (·.2)).getD 2
     else if s.isIdent && imms.contains s.getId then 1
@@ -779,7 +789,7 @@ def elabContract : CommandElab := fun stx => do
   let mut solFns : Array Term := #[]
   let mut known : Array (Name × Nat) := #[]
   let mut solEvents : Array Term := #[]
-  let mut solLibs : Array Term := #[]
+  let mut libGroups : Array (String × Array Term) := #[]
   let mut ctorParamsExtra : Array Term := #[]
   let mut ctorBodyExtra : Array Term := #[]
   for d in decls do
@@ -804,15 +814,18 @@ def elabContract : CommandElab := fun stx => do
         quoteParam x.getId.toString (← elabSolType ctx ty))
       ctorBodyExtra := ctorBodyExtra ++ solBody
     else if d.getKind == ``libD then
-      -- library L fn (input : T) : R
+      -- library L fn (input : T) : R; two decls of the same L merge into one `library` block
+      -- (`Sol.LibraryDecl.functions`), in declaration order.
       let lib : Ident := ⟨d[1]⟩
       let fn : Ident := ⟨d[2]⟩
-      let solLib ← liftTermElabM do
+      let fnTerm ← liftTermElabM do
         let pty ← quoteType (← elabSolType ctx ⟨d[6]⟩)
         let rty ← quoteType (← elabSolType ctx ⟨d[9]⟩)
-        `(({ name := $(strLit lib), function := $(strLit fn), param := $pty, result := $rty } :
-            Charter.Sol.LibraryDecl))
-      solLibs := solLibs.push solLib
+        `(({ function := $(strLit fn), param := $pty, result := $rty } : Charter.Sol.LibraryFn))
+      let name := lib.getId.toString
+      match libGroups.findIdx? (·.1 == name) with
+      | some i => libGroups := libGroups.set! i (name, libGroups[i]!.2.push fnTerm)
+      | none => libGroups := libGroups.push (name, #[fnTerm])
     else if d.getKind == ``fnD then
       -- [internal] function f binders [: R] { body }
       let internal := !d[0].isNone
@@ -886,12 +899,16 @@ def elabContract : CommandElab := fun stx => do
     let ctorParamList ← quoteList (ctorParams ++ ctorParamsExtra)
     let ctorBodyList ← quoteList (ctorAssigns ++ ctorBodyExtra)
     let enumList ← quoteList enumDecls
+    let libDecls ← libGroups.mapM fun (name, fns) => do
+      `(({ name := $(Syntax.mkStrLit name), functions := $(← quoteList fns) } :
+          Charter.Sol.LibraryDecl))
+    let libList ← quoteList libDecls
     let fnList ← quoteList solFns
     `(({ name := $nameLit
          license := "UNLICENSED"
          enums := $enumList
          interfaces := [$iface]
-         libraries := $(← quoteList solLibs)
+         libraries := $libList
          errors := $errList
          events := $eventList
          structs := $structList

@@ -34,6 +34,13 @@ structure Bytes32 where
   val : Fin (2 ^ 256)
   deriving DecidableEq, Repr
 
+/-- A 4-byte value: a Solidity `bytes4`, such as an `IERC1271`/function-selector magic value.
+Its number is the 4 bytes read big-endian, as `UIntN 32` reads a `uint32` (but see `AbiType
+Bytes4`: its ABI word is left-aligned, not the same layout as a `uint32`'s). -/
+structure Bytes4 where
+  val : Fin (2 ^ 32)
+  deriving DecidableEq, Repr
+
 /-- An unsigned word: its width, its number, and the word of a number below the bound. -/
 class Word (α : Type) where
   bits : Nat
@@ -74,6 +81,21 @@ instance : Mod (UIntN n) := ⟨fun a b => ⟨a.val % b.val⟩⟩
 
 /-- The word of a 32-byte value: the same number (Solidity `uint256(b)`). -/
 def Bytes32.toWord (b : Bytes32) : UInt256 := ⟨b.val⟩
+
+/-- The `bytes4` value whose 4 bytes are the low 4 bytes of `n` (Solidity `bytes4(uint32(n))`). -/
+def Bytes4.ofNat (n : Nat) : Bytes4 :=
+  ⟨⟨n % 2 ^ 32, Nat.mod_lt _ (Nat.two_pow_pos 32)⟩⟩
+
+/-- A `bytes4` literal: `m mod 2^32`. -/
+instance : OfNat Bytes4 m := ⟨Bytes4.ofNat m⟩
+
+/-- The number a `bytes4` value holds, zero-extended (Solidity `uint256(uint32(b))`); not the same
+value as its ABI word (`AbiType Bytes4`), which is left-aligned. -/
+def Bytes4.toWord (b : Bytes4) : UInt256 :=
+  ⟨⟨b.val.val, Nat.lt_of_lt_of_le b.val.isLt (Nat.pow_le_pow_right (by decide) (by decide))⟩⟩
+
+/-- The `bytes4` of a 256-bit word's low 4 bytes (Solidity `bytes4(uint32(w))`). -/
+def Bytes4.ofWord (w : UInt256) : Bytes4 := Bytes4.ofNat w.val.val
 
 /-- A value whose `uint256` is the same number: Solidity `uint256(x)`. -/
 class AsWord (α : Type) where
@@ -128,6 +150,7 @@ constructor (value 0) and the empty `String` and `Array` are also what zero stor
 instance : Inhabited Address := ⟨⟨0⟩⟩
 instance : Inhabited (UIntN n) := ⟨⟨⟨0, Nat.two_pow_pos n⟩⟩⟩
 instance : Inhabited Bytes32 := ⟨⟨0⟩⟩
+instance : Inhabited Bytes4 := ⟨⟨0⟩⟩
 instance [Inhabited ν] : Inhabited (Mapping κ ν) := ⟨⟨fun _ => default⟩⟩
 instance [Inhabited α] : Inhabited (FixedArray n α) := ⟨⟨fun _ => default⟩⟩
 instance [Inhabited α] : Inhabited (Packed α) := ⟨⟨default⟩⟩
@@ -141,6 +164,18 @@ def wordBytes (n : Nat) : ByteArray :=
 /-- The number that a 32-byte word holds, or `none` when the input is not 32 bytes long. -/
 def wordValue (b : ByteArray) : Option Nat :=
   if b.size = 32 then some (b.data.foldl (fun acc x => acc * 256 + x.toNat) 0) else none
+
+/-- The big-endian 4-byte form of `n mod 2^32`, left-aligned in a 32-byte word and padded with
+zeros on the right, the ABI head of a `bytes4` (the Solidity ABI specification: a fixed-size
+`bytesN` is right-padded, not left-padded like a number). -/
+def bytes4Bytes (n : Nat) : ByteArray :=
+  ⟨(Array.range 4).map fun i => (n / 2 ^ (8 * (3 - i)) % 256).toUInt8⟩ ++ ⟨Array.replicate 28 0⟩
+
+/-- The number the first 4 bytes of a 32-byte `bytes4` ABI word hold, or `none` when the input is
+not 32 bytes long. -/
+def bytes4Value (b : ByteArray) : Option Nat :=
+  if b.size = 32 then some ((b.data.extract 0 4).foldl (fun acc x => acc * 256 + x.toNat) 0)
+  else none
 
 /-- A type that crosses the ABI boundary: its Solidity type name, whether its ABI encoding is
 dynamic, its encoding, and its decoding. For a static type, `encode` gives the head words; for a
@@ -209,6 +244,11 @@ instance : AbiType Address where
   encode x := wordBytes x.val.val
   decode b := (wordValue b).bind fun n => if h : n < 2 ^ 160 then some ⟨⟨n, h⟩⟩ else none
 
+instance : AbiType Bytes4 where
+  solidityName := "bytes4"
+  encode x := bytes4Bytes x.val.val
+  decode b := (bytes4Value b).bind fun n => if h : n < 2 ^ 32 then some ⟨⟨n, h⟩⟩ else none
+
 /-- A fixed-size array value given by its elements: Solidity `[a, b]`. Its ABI encoding is that
 of a fixed-size array of its elements. -/
 structure Static (α : Type) where
@@ -248,12 +288,17 @@ structure World where
   /-- Keccak-256 of a byte string. -/
   keccak : ByteArray → Bytes32
 
-/-- The context of one call. -/
+/-- The context of one call. `chainId` and `timestamp` default to `0` so that an existing `Env`
+literal (built with the four original fields) still elaborates unchanged. -/
 structure Env where
   caller : Address
   value : UInt256
   self : Address
   ext : World
+  /-- `block.chainid`. -/
+  chainId : UInt256 := 0
+  /-- `block.timestamp`. -/
+  timestamp : UInt256 := 0
 
 /-- A log entry. -/
 structure Event where
@@ -391,6 +436,14 @@ def caller : Contract σ ε Address :=
 def selfAddress : Contract σ ε Address :=
   fun env s => .ok env.self s []
 
+/-- The chain ID (`block.chainid`). -/
+def chainId : Contract σ ε UInt256 :=
+  fun env s => .ok env.chainId s []
+
+/-- The timestamp of the current block (`block.timestamp`). -/
+def timestamp : Contract σ ε UInt256 :=
+  fun env s => .ok env.timestamp s []
+
 /-- Revert with `e`. -/
 def revert (e : ε) : Contract σ ε α :=
   fun _ _ => .revert e
@@ -442,33 +495,49 @@ theorem revert_revert (e : ε) (env : Env) (s : σ) :
 theorem caller_ok (env : Env) (s : σ) :
     (caller : Contract σ ε Address) env s = .ok env.caller s [] := rfl
 
+theorem chainId_ok (env : Env) (s : σ) :
+    (chainId : Contract σ ε UInt256) env s = .ok env.chainId s [] := rfl
+
+theorem timestamp_ok (env : Env) (s : σ) :
+    (timestamp : Contract σ ε UInt256) env s = .ok env.timestamp s [] := rfl
+
 theorem addChecked_ok (a b : UInt256) (e : ε) (h : a.val.val + b.val.val < 2 ^ 256)
     (env : Env) (s : σ) :
     (addChecked a b e : Contract σ ε UInt256) env s = .ok ⟨⟨_, h⟩⟩ s [] := by
-  sorry
+  simp [addChecked, h]
 
 theorem setField_getField (get : σ → α) (set : α → σ → σ) (hget : ∀ a s, get (set a s) = a)
     (a : α) (env : Env) (s : σ) :
     ((setField set a >>= fun _ => getField get) : Contract σ ε α) env s = .ok a (set a s) [] := by
-  sorry
+  have hrun : ((setField set a >>= fun _ => getField get) : Contract σ ε α) env s
+      = .ok (get (set a s)) (set a s) [] := rfl
+  rw [hrun, hget]
 
 theorem mapWrite_mapRead [DecidableEq κ] (field : σ → Mapping κ ν) (set : Mapping κ ν → σ → σ)
     (hfield : ∀ m s, field (set m s) = m) (k : κ) (v : ν) (env : Env) (s : σ) :
     ((mapWrite field set k v >>= fun _ => mapRead field k) : Contract σ ε ν) env s
       = .ok v (set ((field s).set k v) s) [] := by
-  sorry
+  have hrun : ((mapWrite field set k v >>= fun _ => mapRead field k) : Contract σ ε ν) env s
+      = .ok ((field (set ((field s).set k v) s)).get k) (set ((field s).set k v) s) [] := rfl
+  rw [hrun, hfield]
+  simp [Mapping.set]
 
 theorem forBounded_bound (n bound : Nat) (e : ε) (body : Nat → Contract σ ε Unit)
     (h : bound < n) (env : Env) (s : σ) :
     forBounded n bound e body env s = .revert e := by
-  sorry
+  have hc : decide (n ≤ bound) = false := decide_eq_false (by omega)
+  unfold forBounded
+  rw [hc]
+  rfl
 
 theorem arrWrite_arrRead (field : σ → FixedArray n α) (set : FixedArray n α → σ → σ)
     (hfield : ∀ a s, field (set a s) = a) (k : Nat) (v : α) (e : ε) (h : k < n)
     (env : Env) (s : σ) :
     ((arrWrite field set k v e >>= fun _ => arrRead field k e) : Contract σ ε α) env s
       = .ok v (set ((field s).set ⟨k, h⟩ v) s) [] := by
-  sorry
+  unfold arrWrite arrRead
+  simp only [h, dite_true, bind, Bind.bind]
+  simp [hfield, FixedArray.set]
 
 end Contract
 
@@ -479,7 +548,7 @@ inductive Construct where
   | getField | setField | mapRead | mapWrite | require | emit | tokenCall | extCall | forBounded
   | caller | selfAddress | revert | addChecked | subChecked | mulChecked | divChecked | decode
   | widen | narrow | libCall | keccak | staticCall | foldBounded | indexAt
-  | forRange | foldRange | arrRead | arrWrite
+  | forRange | foldRange | arrRead | arrWrite | chainId | timestamp
   deriving DecidableEq, Repr
 
 /-- The Solidity text of each construct, with `$`-named holes that the emitter fills. -/
@@ -512,5 +581,7 @@ def Construct.toSolidity : Construct → String
   | .foldRange => "$T $acc = $init; for (uint256 i = 0; i < $n; ++i) { $body $acc = $next; }"
   | .arrRead => "if (!($k < $n)) revert $Error(); $x = $arr[$k];"
   | .arrWrite => "if (!($k < $n)) revert $Error(); $arr[$k] = $x;"
+  | .chainId => "$x = block.chainid;"
+  | .timestamp => "$x = block.timestamp;"
 
 end Charter

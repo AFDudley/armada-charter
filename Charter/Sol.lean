@@ -18,6 +18,7 @@ inductive SolType where
   | address
   | bool
   | bytes32
+  | bytes4
   | bytes
   | string
   /-- `mapping(key => value)`. -/
@@ -49,6 +50,10 @@ inductive Expr where
   | index (e k : Expr)
   | msgSender
   | addressThis
+  /-- `block.chainid`. -/
+  | chainId
+  /-- `block.timestamp`. -/
+  | timestamp
   | binOp (op : BinOp) (l r : Expr)
   | not (e : Expr)
   /-- `type(uint256).max`. -/
@@ -161,14 +166,21 @@ structure InterfaceDecl where
   functions : List (String × List Param)
   deriving Repr
 
-/-- A linked library function with one parameter and one result. The file holds a stub whose body
-reverts, as armada-poc `contracts/privacy-pool/types/PoseidonLibs.sol` does; the deploy links the
-real library in its place. -/
-structure LibraryDecl where
-  name : String
+/-- One function of a linked library: its name, one parameter and one result. -/
+structure LibraryFn where
   function : String
   param : SolType
   result : SolType
+  deriving Repr
+
+/-- A linked library: one or more functions sharing a Solidity `library` block. The file holds a
+stub whose body reverts, as armada-poc `contracts/privacy-pool/types/PoseidonLibs.sol` does; the
+deploy links the real library in its place. Two `library` declarations of the same name merge
+into one `LibraryDecl` (`Command.lean`'s `elabContract`), so the printer never needs to deduplicate
+a name across the list. -/
+structure LibraryDecl where
+  name : String
+  functions : List LibraryFn
   deriving Repr
 
 /-- A source file: the interfaces it calls through, then one contract. -/
@@ -195,6 +207,7 @@ def SolType.print : SolType → String
   | .address => "address"
   | .bool => "bool"
   | .bytes32 => "bytes32"
+  | .bytes4 => "bytes4"
   | .bytes => "bytes"
   | .string => "string"
   | .mapping k v => s!"mapping({k.print} => {v.print})"
@@ -224,6 +237,8 @@ partial def Expr.print : Expr → String
   | .index e k => s!"{e.print}[{k.print}]"
   | .msgSender => "msg.sender"
   | .addressThis => "address(this)"
+  | .chainId => "block.chainid"
+  | .timestamp => "block.timestamp"
   | .binOp op l r => s!"({l.print} {op.print} {r.print})"
   | .not e => s!"!({e.print})"
   | .maxUint256 => "type(uint256).max"
@@ -283,9 +298,11 @@ def Contract.print (c : Contract) : String :=
     s!"interface {i.name} \{\n" ++ String.join (i.functions.map fun (fn, ps) =>
       s!"    function {fn}({", ".intercalate (ps.map Param.print)}) external returns (bool);\n")
       ++ "}\n\n")
+  let libFn (name : String) (f : LibraryFn) : String :=
+    s!"    function {f.function}({f.param.printLocal} input) public pure returns ({f.result.printLocal}) \{\n"
+      ++ s!"        (input);\n        revert(\"{name}: library not linked\");\n    }\n"
   let libs := String.join (c.libraries.map fun l =>
-    s!"library {l.name} \{\n    function {l.function}({l.param.printLocal} input) public pure returns ({l.result.printLocal}) \{\n"
-      ++ s!"        (input);\n        revert(\"{l.name}: library not linked\");\n    }\n}\n\n")
+    s!"library {l.name} \{\n" ++ String.join (l.functions.map (libFn l.name)) ++ "}\n\n")
   let errors := String.join (c.errors.map fun e => s!"    error {e.name}();\n")
   let events := String.join (c.events.map fun e =>
     s!"    event {e.name}({", ".intercalate (e.params.map fun p => s!"{p.ty.print} {p.name}")});\n")
@@ -312,6 +329,7 @@ partial def Contract.canonical (c : Contract) : SolType → String
   | .address => "address"
   | .bool => "bool"
   | .bytes32 => "bytes32"
+  | .bytes4 => "bytes4"
   | .bytes => "bytes"
   | .string => "string"
   | .mapping .. => "mapping"
