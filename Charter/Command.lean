@@ -90,6 +90,7 @@ syntax (name := packR) &"pack" "(" charter_expr,* ";" ident,* (";" charter_expr,
 syntax (name := hasCodeR) &"hasCode" charter_expr:max : charter_rhs
 syntax (name := ecrecoverR) &"ecrecover" charter_expr:max charter_expr:max charter_expr:max
   charter_expr:max : charter_rhs
+syntax (name := listR) &"list" "[" charter_expr,* "]" : charter_rhs
 syntax (name := callValueR) &"callValue" charter_expr:max charter_expr:max charter_expr:max ident :
   charter_rhs
 syntax (name := msgValueR) &"msgValue" : charter_rhs
@@ -103,6 +104,7 @@ syntax (name := writeAtS) &"writeAt" ident charter_key+ " := " charter_expr:max 
 syntax (name := arrWriteS) &"arrWrite" ident charter_expr:max " := " charter_expr:max ident : charter_stmt
 syntax (name := requireS) &"require" charter_expr:max ident : charter_stmt
 syntax (name := revertS) &"revert" ident : charter_stmt
+syntax (name := touchS) &"touch" charter_expr:max : charter_stmt
 syntax (name := emitS) &"emit" ident "(" charter_expr,* ")" : charter_stmt
 syntax (name := transferS) &"transferFrom" charter_expr:max charter_expr:max charter_expr:max charter_expr:max ident :
   charter_stmt
@@ -602,6 +604,25 @@ def transRhs (c : Ctx) (x : Ident) (ty : Term) (rhs₀ : Syntax) :
           (Charter.Sol.Expr.binOp .add $off (Charter.Sol.Expr.lit $(Syntax.mkNumLit (toString t)))))
         (Charter.Sol.Expr.cast .uint256 $s)))
     return (← `(pure $lean), sol)
+  else if k == ``listR then
+    -- list[x₁, …, xₙ]: a `List T` value of `n` elements of the declared type `T`, as a Solidity
+    -- dynamic memory array (`T[] memory xs = new T[](n); xs[0] = x₁; …`): the one construct that
+    -- builds a genuinely dynamic array value from scalar arguments, unlike `array(...)` (a
+    -- fixed-size `Static`) or `pack(...)` (always `List UInt256`, via `AsWord`).
+    let parts ← (exprArgs rhs[2]).mapM (transExpr c)
+    let elemSty ← match ← elabSolType c ty with
+      | .dynArray e => pure e
+      | _ => throwErrorAt rhs "contract: list[...] must bind to a List type"
+    let elemSTerm ← quoteType elemSty
+    let lean ← `([$(parts.map (·.1)),*])
+    let mut sol : Array Term :=
+      #[← decl (← `(Charter.Sol.Expr.newArray $elemSTerm
+          (Charter.Sol.Expr.lit $(Syntax.mkNumLit (toString parts.size)))))]
+    for h : i in [0:parts.size] do
+      let s := parts[i].2
+      sol := sol.push (← `(Charter.Sol.Stmt.assign
+        (Charter.Sol.Expr.index $xs (Charter.Sol.Expr.lit $(Syntax.mkNumLit (toString i)))) $s))
+    return (← `(pure $lean), sol)
   else if k == ``fnR then
     let fn : Ident := ⟨rhs[0]⟩
     let parts ← (exprArgs rhs[2]).mapM (transExpr c)
@@ -657,6 +678,13 @@ partial def transStmt (c : Ctx) (stx : TSyntax `charter_stmt) :
     let e : Ident := ⟨s[1]⟩
     return (#[(none, ← `(Charter.Contract.revert $(c.err e)))],
       #[← `(Charter.Sol.Stmt.revertErr $(strLit e))])
+  else if k == ``touchS then
+    -- touch e: an expression statement that only reads `e`, the standard Solidity idiom
+    -- (`(e);`) for a deliberately-unused-but-required value -- a parameter the ABI must keep
+    -- but that this pool does not read. References `e` on the Lean side too (discarded through
+    -- a trivial bind), so Lean's own unused-variable linter does not flag the binder either.
+    let (le, se) ← transExpr c ⟨s[1]⟩
+    return (#[(none, ← `(pure $le >>= fun _ => pure ()))], #[← `(Charter.Sol.Stmt.exprStmt $se)])
   else if k == ``emitS then
     let ev : Ident := ⟨s[1]⟩
     let parts ← (exprArgs s[3]).mapM (transExpr c)
