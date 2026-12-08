@@ -52,6 +52,8 @@ syntax:max (name := encodeE) &"encode" "(" charter_expr,* ")" : charter_expr
 syntax:max (name := makeE) &"make" ident "(" charter_expr,* ")" : charter_expr
 syntax:max (name := addrWordE) &"addressWord" "(" charter_expr ")" : charter_expr
 syntax:max (name := uintWordE) &"uintWord" "(" charter_expr ")" : charter_expr
+syntax:max (name := selectorE) &"selector" "(" num ")" : charter_expr
+syntax:max (name := b32ToAddrE) &"bytes32ToAddress" "(" charter_expr ")" : charter_expr
 
 declare_syntax_cat charter_key
 syntax "[" charter_expr "]" : charter_key
@@ -63,12 +65,17 @@ syntax (name := callerR) &"caller" : charter_rhs
 syntax (name := selfR) &"selfAddress" : charter_rhs
 syntax (name := chainIdR) &"chainId" : charter_rhs
 syntax (name := timestampR) &"timestamp" : charter_rhs
+syntax (name := gasPriceR) &"gasPrice" : charter_rhs
 syntax (name := addR) &"addChecked" charter_expr:max charter_expr:max ident : charter_rhs
 syntax (name := subR) &"subChecked" charter_expr:max charter_expr:max ident : charter_rhs
 syntax (name := mulR) &"mulChecked" charter_expr:max charter_expr:max ident : charter_rhs
 syntax (name := divR) &"divChecked" charter_expr:max charter_expr:max ident : charter_rhs
 syntax (name := callR) &"call" charter_expr:max charter_expr:max ident : charter_rhs
 syntax (name := staticR) &"staticcall" charter_expr:max charter_expr:max ident : charter_rhs
+syntax (name := callSelR) &"callSelector" charter_expr:max charter_expr:max
+  "(" charter_expr,* ")" ident : charter_rhs
+syntax (name := staticSelR) &"staticcallSelector" charter_expr:max charter_expr:max
+  "(" charter_expr,* ")" ident : charter_rhs
 syntax (name := indexR) &"indexAt" ident charter_expr:max ident : charter_rhs
 syntax (name := arrReadR) &"arrRead" ident charter_expr:max ident : charter_rhs
 syntax (name := decodeR) &"decode" charter_expr:max ident : charter_rhs
@@ -89,6 +96,8 @@ syntax (name := requireS) &"require" charter_expr:max ident : charter_stmt
 syntax (name := revertS) &"revert" ident : charter_stmt
 syntax (name := emitS) &"emit" ident "(" charter_expr,* ")" : charter_stmt
 syntax (name := transferS) &"transferFrom" charter_expr:max charter_expr:max charter_expr:max charter_expr:max ident :
+  charter_stmt
+syntax (name := tokenTransferS) &"tokenTransfer" charter_expr:max charter_expr:max charter_expr:max ident :
   charter_stmt
 syntax (name := forS) "for " ident " : " term:max " in " ident &"bound" charter_expr:max ident
   " {" charter_stmt* "}" : charter_stmt
@@ -299,6 +308,14 @@ partial def transExpr (c : Ctx) (stx : TSyntax `charter_expr) : TermElabM (Term 
     let (l, s) ← transExpr c ⟨stx.raw[2]⟩
     return (← `(Charter.ToBytes32.toBytes32 $l),
       ← `(Charter.Sol.Expr.cast .bytes32 (Charter.Sol.Expr.cast .uint256 $s)))
+  if stx.raw.getKind == ``selectorE then
+    let n : TSyntax `num := ⟨stx.raw[2]⟩
+    return (← `(Charter.Bytes4.ofNat $n), ← `(Charter.Sol.Expr.bytes4Lit $n))
+  if stx.raw.getKind == ``b32ToAddrE then
+    let (l, s) ← transExpr c ⟨stx.raw[2]⟩
+    return (← `(Charter.bytes32ToAddress $l),
+      ← `(Charter.Sol.Expr.cast .address (Charter.Sol.Expr.cast (.uint 160)
+          (Charter.Sol.Expr.cast .uint256 $s))))
   if stx.raw.getKind == ``makeE then
     let s : Ident := ⟨stx.raw[1]⟩
     let parts ← (exprArgs stx.raw[3]).mapM (transExpr c)
@@ -382,6 +399,8 @@ def transRhs (c : Ctx) (x : Ident) (ty : Term) (rhs₀ : Syntax) :
     return (← `(Charter.Contract.chainId), #[← decl (← `(Charter.Sol.Expr.chainId))])
   else if k == ``timestampR then
     return (← `(Charter.Contract.timestamp), #[← decl (← `(Charter.Sol.Expr.timestamp))])
+  else if k == ``gasPriceR then
+    return (← `(Charter.Contract.gasPrice), #[← decl (← `(Charter.Sol.Expr.gasPrice))])
   else if k == ``addR then
     let ((la, sa), (lb, sb), e) ← arith c rhs
     return (← `(Charter.Contract.addChecked $la $lb $(c.err e)),
@@ -417,6 +436,26 @@ def transRhs (c : Ctx) (x : Ident) (ty : Term) (rhs₀ : Syntax) :
     let ((lt, st), (ld, sd), e) ← arith c rhs
     return (← `(Charter.Contract.extCall $lt $ld $(c.err e)),
       #[← `(Charter.Sol.Stmt.staticCall $(strLit x) $st $sd $(strLit e))])
+  else if k == ``callSelR then
+    let (lt, st) ← transExpr c ⟨rhs[1]⟩
+    let (lsel, ssel) ← transExpr c ⟨rhs[2]⟩
+    let parts ← (exprArgs rhs[4]).mapM (transExpr c)
+    let e : Ident := ⟨rhs[6]⟩
+    let argsData ← `(Charter.abiTuple [$(← parts.mapM fun (l, _) => `(Charter.AbiType.part $l)),*])
+    return (← `(Charter.Contract.callSelector $lt $lsel $argsData $(c.err e)),
+      #[← `(Charter.Sol.Stmt.extCall $(strLit x) $st
+          (Charter.Sol.Expr.encodeWithSelector $ssel $(← quoteList (parts.map (·.2))))
+          $(strLit e))])
+  else if k == ``staticSelR then
+    let (lt, st) ← transExpr c ⟨rhs[1]⟩
+    let (lsel, ssel) ← transExpr c ⟨rhs[2]⟩
+    let parts ← (exprArgs rhs[4]).mapM (transExpr c)
+    let e : Ident := ⟨rhs[6]⟩
+    let argsData ← `(Charter.abiTuple [$(← parts.mapM fun (l, _) => `(Charter.AbiType.part $l)),*])
+    return (← `(Charter.Contract.staticCallSelector $lt $lsel $argsData $(c.err e)),
+      #[← `(Charter.Sol.Stmt.staticCall $(strLit x) $st
+          (Charter.Sol.Expr.encodeWithSelector $ssel $(← quoteList (parts.map (·.2))))
+          $(strLit e))])
   else if k == ``indexR then
     let xsId : Ident := ⟨rhs[1]⟩
     let (li, si) ← transExpr c ⟨rhs[2]⟩
@@ -581,6 +620,13 @@ partial def transStmt (c : Ctx) (stx : TSyntax `charter_stmt) :
     return (#[(none, ← `(Charter.Contract.tokenCall $lt
         (Charter.TokenCall.transferFrom $ls $ld $la) $(c.err e)))],
       #[← `(Charter.Sol.Stmt.tokenCall "transferFrom" $st [$ss, $sd, $sa] $(strLit e))])
+  else if k == ``tokenTransferS then
+    let (lt, st) ← transExpr c ⟨s[1]⟩
+    let (lto, sto) ← transExpr c ⟨s[2]⟩
+    let (la, sa) ← transExpr c ⟨s[3]⟩
+    let e : Ident := ⟨s[4]⟩
+    return (#[(none, ← `(Charter.Contract.tokenTransfer $lt $lto $la $(c.err e)))],
+      #[← `(Charter.Sol.Stmt.tokenCall "transfer" $st [$sto, $sa] $(strLit e))])
   else if k == ``forS then
     -- for x : T in coll bound b e { body }
     let x : Ident := ⟨s[1]⟩
@@ -728,8 +774,9 @@ end
 /-! ## Mutability -/
 
 /-- The Solidity mutability that a statement needs: 0 for `pure`, 1 for `view`, 2 for a state
-change. A write, an event, a token call and an external call change state; a storage read,
-`caller`, `selfAddress`, `chainId`, `timestamp`, a static call and a reference to an immutable
+change. A write, an event, a token call (including `tokenTransfer`) and an external call (`call`,
+`callSelector`) change state; a storage read, `caller`, `selfAddress`, `chainId`, `timestamp`,
+`gasPrice`, a static call (`staticcall`, `staticcallSelector`) and a reference to an immutable
 read it; a library call is `pure` (a declared library's stub is `public pure`); an internal call
 needs what the callee needs (`known`, the functions declared before it), and an unknown callee
 changes state. -/
@@ -737,14 +784,14 @@ partial def mutLevel (imms : Array Name) (known : Array (Name × Nat)) (s₀ : S
   let s := unchoice s₀
   let k := s.getKind
   let here : Nat :=
-    if k == ``writeS || k == ``writeAtS || k == ``emitS || k == ``transferS || k == ``callR
-        || k == ``arrWriteS then 2
+    if k == ``writeS || k == ``writeAtS || k == ``emitS || k == ``transferS
+        || k == ``tokenTransferS || k == ``callR || k == ``callSelR || k == ``arrWriteS then 2
     else if k == ``readR || k == ``readAtR || k == ``callerR || k == ``selfR || k == ``arrReadR
-        || k == ``chainIdR || k == ``timestampR then 1
+        || k == ``chainIdR || k == ``timestampR || k == ``gasPriceR then 1
     else if k == ``fnR || k == ``callS then
       ((known.find? (·.1 == s[0].getId)).map (·.2)).getD 2
     else if s.isIdent && imms.contains s.getId then 1
-    else if k == ``staticR then 1
+    else if k == ``staticR || k == ``staticSelR then 1
     else 0
   s.getArgs.foldl (fun acc a => max acc (mutLevel imms known a)) here
 
@@ -890,7 +937,11 @@ def elabContract : CommandElab := fun stx => do
       `(({ name := $(Syntax.mkStrLit n.getString!),
            members := $(← quoteList (ms.map fun m => (Syntax.mkStrLit m : Term))) } :
           Charter.Sol.EnumDecl))
-    let iface ← `(({ name := "IERC20", functions := [("transferFrom", [{ name := "from", ty := .address }, { name := "to", ty := .address }, { name := "amount", ty := .uint256 }])] } : Charter.Sol.InterfaceDecl))
+    let iface ← `(({ name := "IERC20", functions :=
+      [("transferFrom", [{ name := "from", ty := .address }, { name := "to", ty := .address },
+          { name := "amount", ty := .uint256 }]),
+       ("transfer", [{ name := "to", ty := .address }, { name := "amount", ty := .uint256 }])] } :
+      Charter.Sol.InterfaceDecl))
     let nameLit := Syntax.mkStrLit ns.getString!
     let errList ← quoteList errDecls
     let eventList ← quoteList solEvents

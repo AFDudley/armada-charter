@@ -97,6 +97,12 @@ def Bytes4.toWord (b : Bytes4) : UInt256 :=
 /-- The `bytes4` of a 256-bit word's low 4 bytes (Solidity `bytes4(uint32(w))`). -/
 def Bytes4.ofWord (w : UInt256) : Bytes4 := Bytes4.ofNat w.val.val
 
+/-- The 4 raw bytes of a `bytes4` value, big-endian (Solidity's own byte layout for `bytes4`,
+not the 32-byte, right-padded ABI word `bytes4Bytes` gives): the prefix `abi.encodeWithSelector`
+puts before its arguments' ABI encoding. -/
+def Bytes4.toBytes (b : Bytes4) : ByteArray :=
+  ⟨(Array.range 4).map fun i => (b.val.val / 2 ^ (8 * (3 - i)) % 256).toUInt8⟩
+
 /-- A value whose `uint256` is the same number: Solidity `uint256(x)`. -/
 class AsWord (α : Type) where
   asWord : α → UInt256
@@ -125,6 +131,13 @@ def FixedArray.set (a : FixedArray n α) (i : Fin n) (v : α) : FixedArray n α 
 /-- The address with number `n` (Solidity `address(n)`), such as a precompile's. -/
 def Address.ofNat (n : Nat) : Address :=
   ⟨⟨n % 2 ^ 160, Nat.mod_lt _ (Nat.two_pow_pos 160)⟩⟩
+
+/-- The address of a 32-byte value's low 20 bytes (Solidity `address(uint160(uint256(b)))`, such
+as an unshield's recipient packed into an `npk`): the same number, modulo `2^160`. -/
+def bytes32ToAddress (b : Bytes32) : Address := Address.ofNat b.val.val
+
+theorem bytes32ToAddress_val (b : Bytes32) :
+    (bytes32ToAddress b).val.val = b.val.val % 2 ^ 160 := rfl
 
 /-- `(a * b) mod m` with no overflow in between (Solidity `mulmod`). The emitted Solidity takes
 `mulmod` only with a nonzero literal modulus; here `m = 0` gives `0`. -/
@@ -288,8 +301,8 @@ structure World where
   /-- Keccak-256 of a byte string. -/
   keccak : ByteArray → Bytes32
 
-/-- The context of one call. `chainId` and `timestamp` default to `0` so that an existing `Env`
-literal (built with the four original fields) still elaborates unchanged. -/
+/-- The context of one call. `chainId`, `timestamp` and `gasPrice` default to `0` so that an
+existing `Env` literal (built with the four original fields) still elaborates unchanged. -/
 structure Env where
   caller : Address
   value : UInt256
@@ -299,6 +312,8 @@ structure Env where
   chainId : UInt256 := 0
   /-- `block.timestamp`. -/
   timestamp : UInt256 := 0
+  /-- `tx.gasprice`. -/
+  gasPrice : UInt256 := 0
 
 /-- A log entry. -/
 structure Event where
@@ -369,12 +384,33 @@ def emit (ev : Event) : Contract σ ε Unit :=
 def tokenCall (token : Address) (c : TokenCall) (e : ε) : Contract σ ε Unit :=
   fun env s => if env.ext.tokenAccepts token c then .ok () s [] else .revert e
 
+/-- Transfer `amount` of a token to `to` from this contract's own balance (Solidity
+`IERC20(token).transfer(to, amount)`); revert with `e` when the token does not accept the
+call. -/
+def tokenTransfer (token to : Address) (amount : UInt256) (e : ε) : Contract σ ε Unit :=
+  tokenCall token (.transfer to amount) e
+
 /-- Call another contract and return its return data; revert with `e` when the callee reverts. -/
 def extCall (target : Address) (data : ByteArray) (e : ε) : Contract σ ε ByteArray :=
   fun env s =>
     match env.ext.call target data with
     | some out => .ok out s []
     | none => .revert e
+
+/-- Call another contract with a selector-prefixed, ABI-encoded calldata (Solidity
+`target.call(abi.encodeWithSelector(sel, args))`), the standard inter-contract call form (no
+`fallback()` dispatch); revert with `e` when the callee reverts. -/
+def callSelector (target : Address) (sel : Bytes4) (args : ByteArray) (e : ε) :
+    Contract σ ε ByteArray :=
+  extCall target (Bytes4.toBytes sel ++ args) e
+
+/-- `staticcall` with a selector-prefixed, ABI-encoded calldata (Solidity
+`target.staticcall(abi.encodeWithSelector(sel, args))`); revert with `e` when the callee
+reverts. The world gives no read/write distinction (`World.call` serves both), as the existing
+`extCall`/`staticCall` pair already does. -/
+def staticCallSelector (target : Address) (sel : Bytes4) (args : ByteArray) (e : ε) :
+    Contract σ ε ByteArray :=
+  extCall target (Bytes4.toBytes sel ++ args) e
 
 /-- Call a function of a linked library (`Library.function`) and return its return data; revert
 with `e` when it reverts. -/
@@ -444,6 +480,10 @@ def chainId : Contract σ ε UInt256 :=
 def timestamp : Contract σ ε UInt256 :=
   fun env s => .ok env.timestamp s []
 
+/-- `tx.gasprice`. -/
+def gasPrice : Contract σ ε UInt256 :=
+  fun env s => .ok env.gasPrice s []
+
 /-- Revert with `e`. -/
 def revert (e : ε) : Contract σ ε α :=
   fun _ _ => .revert e
@@ -501,6 +541,29 @@ theorem chainId_ok (env : Env) (s : σ) :
 theorem timestamp_ok (env : Env) (s : σ) :
     (timestamp : Contract σ ε UInt256) env s = .ok env.timestamp s [] := rfl
 
+theorem gasPrice_ok (env : Env) (s : σ) :
+    (gasPrice : Contract σ ε UInt256) env s = .ok env.gasPrice s [] := rfl
+
+theorem tokenTransfer_ok (token to : Address) (amount : UInt256) (e : ε) (env : Env) (s : σ)
+    (h : env.ext.tokenAccepts token (.transfer to amount) = true) :
+    (tokenTransfer token to amount e : Contract σ ε Unit) env s = .ok () s [] := by
+  simp [tokenTransfer, tokenCall, h]
+
+theorem tokenTransfer_revert (token to : Address) (amount : UInt256) (e : ε) (env : Env) (s : σ)
+    (h : env.ext.tokenAccepts token (.transfer to amount) = false) :
+    (tokenTransfer token to amount e : Contract σ ε Unit) env s = .revert e := by
+  simp [tokenTransfer, tokenCall, h]
+
+theorem callSelector_ok (target : Address) (sel : Bytes4) (args out : ByteArray) (e : ε)
+    (env : Env) (s : σ) (h : env.ext.call target (Bytes4.toBytes sel ++ args) = some out) :
+    (callSelector target sel args e : Contract σ ε ByteArray) env s = .ok out s [] := by
+  simp [callSelector, extCall, h]
+
+theorem staticCallSelector_ok (target : Address) (sel : Bytes4) (args out : ByteArray) (e : ε)
+    (env : Env) (s : σ) (h : env.ext.call target (Bytes4.toBytes sel ++ args) = some out) :
+    (staticCallSelector target sel args e : Contract σ ε ByteArray) env s = .ok out s [] := by
+  simp [staticCallSelector, extCall, h]
+
 theorem addChecked_ok (a b : UInt256) (e : ε) (h : a.val.val + b.val.val < 2 ^ 256)
     (env : Env) (s : σ) :
     (addChecked a b e : Contract σ ε UInt256) env s = .ok ⟨⟨_, h⟩⟩ s [] := by
@@ -545,10 +608,11 @@ end Contract
 
 /-- The constructs of the library, one constructor each. -/
 inductive Construct where
-  | getField | setField | mapRead | mapWrite | require | emit | tokenCall | extCall | forBounded
-  | caller | selfAddress | revert | addChecked | subChecked | mulChecked | divChecked | decode
-  | widen | narrow | libCall | keccak | staticCall | foldBounded | indexAt
-  | forRange | foldRange | arrRead | arrWrite | chainId | timestamp
+  | getField | setField | mapRead | mapWrite | require | emit | tokenCall | tokenTransfer
+  | extCall | forBounded | caller | selfAddress | revert | addChecked | subChecked | mulChecked
+  | divChecked | decode | widen | narrow | libCall | keccak | staticCall | foldBounded | indexAt
+  | forRange | foldRange | arrRead | arrWrite | chainId | timestamp | gasPrice
+  | callSelector | staticCallSelector | bytes32ToAddress
   deriving DecidableEq, Repr
 
 /-- The Solidity text of each construct, with `$`-named holes that the emitter fills. -/
@@ -583,5 +647,12 @@ def Construct.toSolidity : Construct → String
   | .arrWrite => "if (!($k < $n)) revert $Error(); $arr[$k] = $x;"
   | .chainId => "$x = block.chainid;"
   | .timestamp => "$x = block.timestamp;"
+  | .gasPrice => "$x = tx.gasprice;"
+  | .tokenTransfer => "if (!IERC20($token).transfer($to, $amount)) revert $Error();"
+  | .callSelector =>
+    "(bool ok, bytes memory $out) = $target.call(abi.encodeWithSelector($sel, $args)); if (!ok) revert $Error();"
+  | .staticCallSelector =>
+    "(bool ok, bytes memory $out) = $target.staticcall(abi.encodeWithSelector($sel, $args)); if (!ok) revert $Error();"
+  | .bytes32ToAddress => "$x = address(uint160(uint256($b)));"
 
 end Charter

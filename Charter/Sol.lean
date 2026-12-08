@@ -54,6 +54,8 @@ inductive Expr where
   | chainId
   /-- `block.timestamp`. -/
   | timestamp
+  /-- `tx.gasprice`. -/
+  | gasPrice
   | binOp (op : BinOp) (l r : Expr)
   | not (e : Expr)
   /-- `type(uint256).max`. -/
@@ -74,6 +76,10 @@ inductive Expr where
   | newArray (elem : SolType) (n : Expr)
   /-- `(c ? a : b)`: a conditional expression. -/
   | cond (c a b : Expr)
+  /-- `bytes4(0x…)`: a selector literal, printed in hex. -/
+  | bytes4Lit (n : Nat)
+  /-- `abi.encodeWithSelector(sel, args)`: a selector-prefixed call's calldata. -/
+  | encodeWithSelector (sel : Expr) (args : List Expr)
   deriving Repr, Inhabited
 
 /-- A statement. -/
@@ -239,6 +245,7 @@ partial def Expr.print : Expr → String
   | .addressThis => "address(this)"
   | .chainId => "block.chainid"
   | .timestamp => "block.timestamp"
+  | .gasPrice => "tx.gasprice"
   | .binOp op l r => s!"({l.print} {op.print} {r.print})"
   | .not e => s!"!({e.print})"
   | .maxUint256 => "type(uint256).max"
@@ -250,6 +257,15 @@ partial def Expr.print : Expr → String
   | .arrayLit es => s!"[{", ".intercalate (es.map Expr.print)}]"
   | .newArray t n => s!"new {t.print}[]({n.print})"
   | .cond c a b => s!"({c.print} ? {a.print} : {b.print})"
+  | .bytes4Lit n => s!"bytes4(0x{hexPad n 8})"
+  | .encodeWithSelector sel args =>
+    s!"abi.encodeWithSelector({", ".intercalate (sel.print :: args.map Expr.print)})"
+where
+  /-- The hex digits of `n`, zero-padded on the left to at least `digits` long (lowercase, no
+  `0x` prefix): the literal form Solidity needs for a fixed-size value such as a selector. -/
+  hexPad (n digits : Nat) : String :=
+    let s := String.ofList (Nat.toDigits 16 n)
+    String.ofList (List.replicate (digits - s.length) '0') ++ s
 
 partial def Stmt.print (ind : String) : Stmt → String
   | .decl t n v => s!"{ind}{t.printLocal} {n} = {v.print};\n"
