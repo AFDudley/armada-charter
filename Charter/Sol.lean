@@ -49,6 +49,8 @@ inductive Expr where
   /-- `e[k]`. -/
   | index (e k : Expr)
   | msgSender
+  /-- `msg.value`. -/
+  | msgValue
   | addressThis
   /-- `block.chainid`. -/
   | chainId
@@ -106,6 +108,13 @@ inductive Stmt where
   | extCall (out : String) (target data : Expr) (err : String)
   /-- `(bool ok, bytes memory out) = target.staticcall(data); if (!ok) revert E();`. -/
   | staticCall (out : String) (target data : Expr) (err : String)
+  /-- `if (cond) { then } else { else }`. -/
+  | ifThenElse (cond : Expr) (thenBody elseBody : List Stmt)
+  /-- `(bool ok, bytes memory out) = target.call{value: val}(data); if (!ok) revert E();`. -/
+  | extCallValue (out : String) (target val data : Expr) (err : String)
+  /-- `(bool ok, bytes memory out) = target.staticcall(data);`, with no revert on failure: the
+  non-reverting `tryStaticcallSelector` form. -/
+  | tryStaticCall (ok out : String) (target data : Expr)
   /-- An expression statement, such as a call of an internal function. -/
   | exprStmt (e : Expr)
   /-- `return e;`. -/
@@ -123,10 +132,17 @@ structure ErrorDecl where
   name : String
   deriving Repr
 
+/-- One parameter of an event; `indexed` when it is also a log topic. -/
+structure EventParam where
+  name : String
+  ty : SolType
+  indexed : Bool := false
+  deriving Repr
+
 /-- An event. -/
 structure EventDecl where
   name : String
-  params : List Param
+  params : List EventParam
   deriving Repr
 
 /-- A struct. -/
@@ -142,12 +158,13 @@ structure EnumDecl where
   deriving Repr
 
 /-- A storage variable; an immutable when `immutable` is true; a constant with value `value`
-when that is given. -/
+when that is given, printed `public` when `isPublic` is set (otherwise `internal`). -/
 structure StateVar where
   name : String
   ty : SolType
   immutable : Bool := false
   value : Option Nat := none
+  isPublic : Bool := false
   deriving Repr
 
 /-- Whether a function is `external` or `internal`. -/
@@ -163,6 +180,8 @@ structure Function where
   result : Option SolType := none
   /-- `pure`, `view`, or empty for a function that changes state. -/
   mutability : String := ""
+  /-- Whether an `external` function accepts Ether (Solidity `payable`). -/
+  payable : Bool := false
   body : List Stmt
   deriving Repr
 
@@ -172,11 +191,14 @@ structure InterfaceDecl where
   functions : List (String × List Param)
   deriving Repr
 
-/-- One function of a linked library: its name, one parameter and one result. -/
+/-- One function of a linked library: its name, its parameters and its result; `view` when the
+real library function only reads state (solc gives a linked `view` library call that same
+mutability, not `pure`). -/
 structure LibraryFn where
   function : String
-  param : SolType
+  params : List Param
   result : SolType
+  view : Bool := false
   deriving Repr
 
 /-- A linked library: one or more functions sharing a Solidity `library` block. The file holds a
@@ -203,6 +225,8 @@ structure Contract where
   ctorParams : List Param := []
   ctorBody : List Stmt := []
   functions : List Function := []
+  /-- Whether the contract declares `receive() external payable {}`. -/
+  hasReceive : Bool := false
   deriving Repr
 
 /-! ## The printer -/
@@ -235,6 +259,13 @@ def BinOp.print : BinOp → String
   | .lt => "<" | .le => "<=" | .gt => ">" | .ge => ">=" | .eq => "==" | .ne => "!="
   | .and => "&&" | .or => "||"
 
+/-- The hex digits of `n`, zero-padded on the left to at least `digits` long (lowercase, no `0x`
+prefix): the literal form Solidity needs for a fixed-size value such as a selector or a
+`bytes32`/`bytes4` constant. -/
+def hexPad (n digits : Nat) : String :=
+  let s := String.ofList (Nat.toDigits 16 n)
+  String.ofList (List.replicate (digits - s.length) '0') ++ s
+
 partial def Expr.print : Expr → String
   | .lit n => toString n
   | .litBool b => if b then "true" else "false"
@@ -242,6 +273,7 @@ partial def Expr.print : Expr → String
   | .member e f => s!"{e.print}.{f}"
   | .index e k => s!"{e.print}[{k.print}]"
   | .msgSender => "msg.sender"
+  | .msgValue => "msg.value"
   | .addressThis => "address(this)"
   | .chainId => "block.chainid"
   | .timestamp => "block.timestamp"
@@ -260,12 +292,6 @@ partial def Expr.print : Expr → String
   | .bytes4Lit n => s!"bytes4(0x{hexPad n 8})"
   | .encodeWithSelector sel args =>
     s!"abi.encodeWithSelector({", ".intercalate (sel.print :: args.map Expr.print)})"
-where
-  /-- The hex digits of `n`, zero-padded on the left to at least `digits` long (lowercase, no
-  `0x` prefix): the literal form Solidity needs for a fixed-size value such as a selector. -/
-  hexPad (n digits : Nat) : String :=
-    let s := String.ofList (Nat.toDigits 16 n)
-    String.ofList (List.replicate (digits - s.length) '0') ++ s
 
 partial def Stmt.print (ind : String) : Stmt → String
   | .decl t n v => s!"{ind}{t.printLocal} {n} = {v.print};\n"
@@ -287,6 +313,14 @@ partial def Stmt.print (ind : String) : Stmt → String
   | .staticCall out tgt d e =>
     s!"{ind}(bool {out}Ok, bytes memory {out}) = {tgt.print}.staticcall({d.print});\n"
       ++ s!"{ind}if (!{out}Ok) revert {e}();\n"
+  | .ifThenElse c t e =>
+    s!"{ind}if ({c.print}) \{\n" ++ String.join (t.map (Stmt.print (ind ++ "    ")))
+      ++ s!"{ind}} else \{\n" ++ String.join (e.map (Stmt.print (ind ++ "    "))) ++ s!"{ind}}\n"
+  | .extCallValue out tgt v d e =>
+    s!"{ind}(bool {out}Ok, bytes memory {out}) = {tgt.print}.call\{value: {v.print}}({d.print});\n"
+      ++ s!"{ind}if (!{out}Ok) revert {e}();\n"
+  | .tryStaticCall ok out tgt d =>
+    s!"{ind}(bool {ok}, bytes memory {out}) = {tgt.print}.staticcall({d.print});\n"
   | .exprStmt e => s!"{ind}{e.print};\n"
   | .ret e => s!"{ind}return {e.print};\n"
 
@@ -294,16 +328,22 @@ def Param.print (p : Param) : String := s!"{p.ty.printLocal} {p.name}"
 
 def Function.print (f : Function) : String :=
   let vis := if f.vis == .external then "external" else "internal"
+  let payableStr := if f.payable then " payable" else ""
   let ret := match f.result with
     | some t => s!" returns ({t.printLocal})"
     | none => ""
   let modifier := if f.mutability.isEmpty then "" else " " ++ f.mutability
-  s!"    function {f.name}({", ".intercalate (f.params.map Param.print)}) {vis}{modifier}{ret} \{\n"
+  s!"    function {f.name}({", ".intercalate (f.params.map Param.print)}) {vis}{payableStr}{modifier}{ret} \{\n"
     ++ String.join (f.body.map (Stmt.print "        ")) ++ "    }\n"
 
 def StateVar.print (v : StateVar) : String :=
   match v.value with
-  | some n => s!"    {v.ty.print} internal constant {v.name} = {n};\n"
+  | some n =>
+    let vis := if v.isPublic then "public" else "internal"
+    match v.ty with
+    | .bytes32 => s!"    {v.ty.print} {vis} constant {v.name} = 0x{hexPad n 64};\n"
+    | .bytes4 => s!"    {v.ty.print} {vis} constant {v.name} = bytes4(0x{hexPad n 8});\n"
+    | _ => s!"    {v.ty.print} {vis} constant {v.name} = {n};\n"
   | none =>
     if v.immutable then s!"    {v.ty.print} internal immutable {v.name};\n"
     else s!"    {v.ty.print} internal {v.name};\n"
@@ -315,13 +355,20 @@ def Contract.print (c : Contract) : String :=
       s!"    function {fn}({", ".intercalate (ps.map Param.print)}) external returns (bool);\n")
       ++ "}\n\n")
   let libFn (name : String) (f : LibraryFn) : String :=
-    s!"    function {f.function}({f.param.printLocal} input) public pure returns ({f.result.printLocal}) \{\n"
-      ++ s!"        (input);\n        revert(\"{name}: library not linked\");\n    }\n"
+    let mutKind := if f.view then "view" else "pure"
+    -- A `view` stub also reads `block.timestamp` so solc does not suggest restricting it to
+    -- `pure` (the real, linked implementation does read chain state; the stub's own revert body
+    -- otherwise touches nothing, which solc would flag).
+    let viewTouch := if f.view then "        block.timestamp;\n" else ""
+    let silence := String.join (f.params.map fun p => s!"        ({p.name});\n")
+    s!"    function {f.function}({", ".intercalate (f.params.map Param.print)}) public {mutKind} returns ({f.result.printLocal}) \{\n"
+      ++ silence ++ viewTouch ++ s!"        revert(\"{name}: library not linked\");\n    }\n"
   let libs := String.join (c.libraries.map fun l =>
     s!"library {l.name} \{\n" ++ String.join (l.functions.map (libFn l.name)) ++ "}\n\n")
   let errors := String.join (c.errors.map fun e => s!"    error {e.name}();\n")
   let events := String.join (c.events.map fun e =>
-    s!"    event {e.name}({", ".intercalate (e.params.map fun p => s!"{p.ty.print} {p.name}")});\n")
+    s!"    event {e.name}({", ".intercalate (e.params.map fun p =>
+      s!"{p.ty.print}{if p.indexed then " indexed" else ""} {p.name}")});\n")
   let enums := String.join (c.enums.map fun e =>
     s!"    enum {e.name} \{ {", ".intercalate e.members} }\n")
   let structs := String.join (c.structs.map fun s =>
@@ -330,9 +377,10 @@ def Contract.print (c : Contract) : String :=
   let vars := String.join (c.stateVars.map StateVar.print)
   let ctor := s!"    constructor({", ".intercalate (c.ctorParams.map Param.print)}) \{\n"
     ++ String.join (c.ctorBody.map (Stmt.print "        ")) ++ "    }\n"
+  let receive := if c.hasReceive then "    receive() external payable {}\n" else ""
   let fns := String.join (c.functions.map fun f => "\n" ++ f.print)
   s!"// SPDX-License-Identifier: {c.license}\npragma solidity 0.8.31;\n\n{ifaces}{libs}"
-    ++ s!"contract {c.name} \{\n{errors}{events}{enums}{structs}{vars}\n{ctor}{fns}}\n"
+    ++ s!"contract {c.name} \{\n{errors}{events}{enums}{structs}{vars}\n{ctor}{receive}{fns}}\n"
 
 /-! ## ABI signatures -/
 

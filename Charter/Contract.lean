@@ -69,6 +69,11 @@ instance [Word α] : ToBytes32 α := ⟨fun x => ⟨(Word.widen x).val⟩⟩
 /-- A word literal: `m mod 2^n`. -/
 instance : OfNat (UIntN n) m := ⟨⟨m % 2 ^ n, Nat.mod_lt _ (Nat.two_pow_pos n)⟩⟩
 
+/-- The word of `m mod 2^n` (a total conversion, unlike `Word.ofNat?`'s partial check): Solidity's
+implicit `uint256 → uintN` truncation, used where the source is already known to fit (such as a
+`ByteArray.size`, far below `2^256`). -/
+def UIntN.ofNat (m : Nat) : UIntN n := ⟨⟨m % 2 ^ n, Nat.mod_lt _ (Nat.two_pow_pos n)⟩⟩
+
 /-- Words compare as numbers. -/
 instance : LT (UIntN n) := ⟨fun a b => a.val < b.val⟩
 instance : LE (UIntN n) := ⟨fun a b => a.val ≤ b.val⟩
@@ -81,6 +86,13 @@ instance : Mod (UIntN n) := ⟨fun a b => ⟨a.val % b.val⟩⟩
 
 /-- The word of a 32-byte value: the same number (Solidity `uint256(b)`). -/
 def Bytes32.toWord (b : Bytes32) : UInt256 := ⟨b.val⟩
+
+/-- The `bytes32` value of `n mod 2^256` (Solidity `bytes32(uint256(n))`). -/
+def Bytes32.ofNat (n : Nat) : Bytes32 :=
+  ⟨⟨n % 2 ^ 256, Nat.mod_lt _ (Nat.two_pow_pos 256)⟩⟩
+
+/-- A `bytes32` literal: `m mod 2^256`. -/
+instance : OfNat Bytes32 m := ⟨Bytes32.ofNat m⟩
 
 /-- The `bytes4` value whose 4 bytes are the low 4 bytes of `n` (Solidity `bytes4(uint32(n))`). -/
 def Bytes4.ofNat (n : Nat) : Bytes4 :=
@@ -300,6 +312,16 @@ structure World where
   library : String → ByteArray → Option ByteArray
   /-- Keccak-256 of a byte string. -/
   keccak : ByteArray → Bytes32
+  /-- Whether the address holds contract code (Solidity `addr.code.length > 0`); `false` for
+  every address by default, so an existing `World` literal still elaborates unchanged. -/
+  hasCode : Address → Bool := fun _ => false
+  /-- The signer address a signature recovers (Solidity `ecrecover`); the zero address for
+  every input by default. -/
+  ecrecover : Bytes32 → UIntN 8 → Bytes32 → Bytes32 → Address := fun _ _ _ _ => Address.ofNat 0
+  /-- The return data of a call that also sends value (Solidity `target.call{value: v}(data)`);
+  `call` with the value ignored by default, so an existing `World` literal still elaborates
+  unchanged. -/
+  callValue : Address → UInt256 → ByteArray → Option ByteArray := fun target _ data => call target data
 
 /-- The context of one call. `chainId`, `timestamp` and `gasPrice` default to `0` so that an
 existing `Env` literal (built with the four original fields) still elaborates unchanged. -/
@@ -412,6 +434,35 @@ def staticCallSelector (target : Address) (sel : Bytes4) (args : ByteArray) (e :
     Contract σ ε ByteArray :=
   extCall target (Bytes4.toBytes sel ++ args) e
 
+/-- Whether an address holds contract code (Solidity `addr.code.length > 0`), such as an
+EIP-1271 signer that must be a contract. -/
+def hasCode (addr : Address) : Contract σ ε Bool :=
+  fun env s => .ok (env.ext.hasCode addr) s []
+
+/-- The signer address a signature recovers (Solidity `ecrecover(digest, v, r, s)`). -/
+def ecrecover (digest : Bytes32) (v : UIntN 8) (r sig : Bytes32) : Contract σ ε Address :=
+  fun env s => .ok (env.ext.ecrecover digest v r sig) s []
+
+/-- Call another contract, sending `val` with the call (Solidity
+`target.call{value: val}(data)`); revert with `e` when the callee reverts. -/
+def callValue (target : Address) (val : UInt256) (data : ByteArray) (e : ε) :
+    Contract σ ε ByteArray :=
+  fun env s =>
+    match env.ext.callValue target val data with
+    | some out => .ok out s []
+    | none => .revert e
+
+/-- `staticcall` with a selector-prefixed, ABI-encoded calldata, reporting failure instead of
+reverting (Solidity `(bool ok, bytes memory out) = target.staticcall(abi.encodeWithSelector(sel,
+args))`, with no `if (!ok) revert` after it): the EIP-1271/Nitro pattern of trying a call and
+falling back when it fails, rather than treating failure as this call's own error. -/
+def tryStaticCallSelector (target : Address) (sel : Bytes4) (args : ByteArray) :
+    Contract σ ε (Bool × ByteArray) :=
+  fun env s =>
+    match env.ext.call target (Bytes4.toBytes sel ++ args) with
+    | some out => .ok (true, out) s []
+    | none => .ok (false, ByteArray.empty) s []
+
 /-- Call a function of a linked library (`Library.function`) and return its return data; revert
 with `e` when it reverts. -/
 def libCall (fn : String) (data : ByteArray) (e : ε) : Contract σ ε ByteArray :=
@@ -483,6 +534,11 @@ def timestamp : Contract σ ε UInt256 :=
 /-- `tx.gasprice`. -/
 def gasPrice : Contract σ ε UInt256 :=
   fun env s => .ok env.gasPrice s []
+
+/-- The value sent with the current call (`msg.value`): the same `Env.value` a token transfer's
+own call context carries, read here under its Solidity name. -/
+def msgValue : Contract σ ε UInt256 :=
+  fun env s => .ok env.value s []
 
 /-- Revert with `e`. -/
 def revert (e : ε) : Contract σ ε α :=
@@ -563,6 +619,33 @@ theorem staticCallSelector_ok (target : Address) (sel : Bytes4) (args out : Byte
     (env : Env) (s : σ) (h : env.ext.call target (Bytes4.toBytes sel ++ args) = some out) :
     (staticCallSelector target sel args e : Contract σ ε ByteArray) env s = .ok out s [] := by
   simp [staticCallSelector, extCall, h]
+
+theorem hasCode_ok (addr : Address) (env : Env) (s : σ) :
+    (hasCode addr : Contract σ ε Bool) env s = .ok (env.ext.hasCode addr) s [] := rfl
+
+theorem ecrecover_ok (digest : Bytes32) (v : UIntN 8) (r sig : Bytes32) (env : Env) (s : σ) :
+    (ecrecover digest v r sig : Contract σ ε Address) env s
+      = .ok (env.ext.ecrecover digest v r sig) s [] := rfl
+
+theorem callValue_ok (target : Address) (val : UInt256) (data out : ByteArray) (e : ε)
+    (env : Env) (s : σ) (h : env.ext.callValue target val data = some out) :
+    (callValue target val data e : Contract σ ε ByteArray) env s = .ok out s [] := by
+  simp [callValue, h]
+
+theorem tryStaticCallSelector_ok (target : Address) (sel : Bytes4) (args out : ByteArray)
+    (env : Env) (s : σ) (h : env.ext.call target (Bytes4.toBytes sel ++ args) = some out) :
+    (tryStaticCallSelector target sel args : Contract σ ε (Bool × ByteArray)) env s
+      = .ok (true, out) s [] := by
+  simp [tryStaticCallSelector, h]
+
+theorem tryStaticCallSelector_none (target : Address) (sel : Bytes4) (args : ByteArray)
+    (env : Env) (s : σ) (h : env.ext.call target (Bytes4.toBytes sel ++ args) = none) :
+    (tryStaticCallSelector target sel args : Contract σ ε (Bool × ByteArray)) env s
+      = .ok (false, ByteArray.empty) s [] := by
+  simp [tryStaticCallSelector, h]
+
+theorem msgValue_ok (env : Env) (s : σ) :
+    (msgValue : Contract σ ε UInt256) env s = .ok env.value s [] := rfl
 
 theorem addChecked_ok (a b : UInt256) (e : ε) (h : a.val.val + b.val.val < 2 ^ 256)
     (env : Env) (s : σ) :

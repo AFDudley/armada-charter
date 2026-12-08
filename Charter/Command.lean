@@ -54,6 +54,7 @@ syntax:max (name := addrWordE) &"addressWord" "(" charter_expr ")" : charter_exp
 syntax:max (name := uintWordE) &"uintWord" "(" charter_expr ")" : charter_expr
 syntax:max (name := selectorE) &"selector" "(" num ")" : charter_expr
 syntax:max (name := b32ToAddrE) &"bytes32ToAddress" "(" charter_expr ")" : charter_expr
+syntax:max (name := bytesLenE) &"bytesLen" "(" charter_expr ")" : charter_expr
 
 declare_syntax_cat charter_key
 syntax "[" charter_expr "]" : charter_key
@@ -86,6 +87,14 @@ syntax (name := fnR) ident "(" charter_expr,* ")" : charter_rhs
 syntax (name := libR) &"libcall" ident ident "(" charter_expr,* ")" ident : charter_rhs
 syntax (name := keccakR) &"keccak" charter_expr:max : charter_rhs
 syntax (name := packR) &"pack" "(" charter_expr,* ";" ident,* (";" charter_expr,*)? ")" : charter_rhs
+syntax (name := hasCodeR) &"hasCode" charter_expr:max : charter_rhs
+syntax (name := ecrecoverR) &"ecrecover" charter_expr:max charter_expr:max charter_expr:max
+  charter_expr:max : charter_rhs
+syntax (name := callValueR) &"callValue" charter_expr:max charter_expr:max charter_expr:max ident :
+  charter_rhs
+syntax (name := msgValueR) &"msgValue" : charter_rhs
+syntax (name := staticSelTryR) &"tryStaticcallSelector" charter_expr:max charter_expr:max
+  "(" charter_expr,* ")" : charter_rhs
 
 declare_syntax_cat charter_stmt (behavior := both)
 syntax "let " ident " : " term:max " ← " charter_rhs : charter_stmt
@@ -110,18 +119,27 @@ syntax (name := yieldS) &"yield" charter_expr:max : charter_stmt
 syntax "if " charter_expr " {" charter_stmt* "}" : charter_stmt
 syntax "return " charter_expr:max : charter_stmt
 syntax (name := callS) ident "(" charter_expr,* ")" : charter_stmt
+syntax (name := letPairS) "let " "(" ident " : " term:max "," ident " : " term:max ")" " ← "
+  charter_rhs : charter_stmt
+syntax (name := ifElseS) "if " charter_expr " {" charter_stmt* "}" "else" "{" charter_stmt* "}" :
+  charter_stmt
 
 declare_syntax_cat charter_binder
 syntax "(" ident " : " term ")" : charter_binder
 
+declare_syntax_cat charter_event_binder
+syntax "(" ident " : " term ")" : charter_event_binder
+syntax (name := indexedBinder) "(" &"indexed" ident " : " term ")" : charter_event_binder
+
 declare_syntax_cat charter_decl (behavior := both)
 syntax (name := immD) &"immutable" ident " : " term:max : charter_decl
-syntax (name := constD) &"constant" ident " : " term:max " := " num : charter_decl
-syntax (name := eventD) &"event" ident charter_binder* : charter_decl
-syntax (name := fnD) (&"internal")? &"function" ident charter_binder* (" : " term:max)?
-  " {" charter_stmt* "}" : charter_decl
-syntax (name := libD) &"library" ident ident "(" ident " : " term ")" " : " term:max : charter_decl
+syntax (name := constD) (&"public")? &"constant" ident " : " term:max " := " num : charter_decl
+syntax (name := eventD) &"event" ident charter_event_binder* : charter_decl
+syntax (name := fnD) (&"internal")? (&"payable")? &"function" ident charter_binder*
+  (" : " term:max)? " {" charter_stmt* "}" : charter_decl
+syntax (name := libD) &"library" (&"view")? ident ident charter_binder+ " : " term:max : charter_decl
 syntax (name := ctorD) &"constructor" charter_binder* " {" charter_stmt* "}" : charter_decl
+syntax (name := receiveD) &"receive" : charter_decl
 
 /-- `contract C storage S errors E decls`. -/
 syntax (name := contractCmd) "contract " ident &"storage" ident &"errors" ident charter_decl* :
@@ -213,6 +231,11 @@ partial def quoteType : Sol.SolType → TermElabM Term
 def quoteParam (name : String) (ty : Sol.SolType) : TermElabM Term := do
   `(({ name := $(Syntax.mkStrLit name), ty := $(← quoteType ty) } : Charter.Sol.Param))
 
+def quoteEventParam (name : String) (ty : Sol.SolType) (indexed : Bool) : TermElabM Term := do
+  let idxTerm : Term ← if indexed then `(true) else `(false)
+  `(({ name := $(Syntax.mkStrLit name), ty := $(← quoteType ty), indexed := $idxTerm } :
+      Charter.Sol.EventParam))
+
 def quoteList (xs : Array Term) : TermElabM Term := `([$xs,*])
 
 /-! ## Translation -/
@@ -269,6 +292,7 @@ def unchoice (s : Syntax) : Syntax :=
 def exprArgs (stx : Syntax) : Array (TSyntax `charter_expr) :=
   stx.getSepArgs.map (⟨·⟩)
 
+set_option maxHeartbeats 1000000 in
 /-- An expression: its Lean term and its `Sol.Expr` term. -/
 partial def transExpr (c : Ctx) (stx : TSyntax `charter_expr) : TermElabM (Term × Term) := do
   if stx.raw.getKind == ``encodeE then
@@ -300,6 +324,10 @@ partial def transExpr (c : Ctx) (stx : TSyntax `charter_expr) : TermElabM (Term 
   if stx.raw.getKind == ``toWordE then
     let (l, s) ← transExpr c ⟨stx.raw[2]⟩
     return (← `(Charter.Bytes32.toWord $l), ← `(Charter.Sol.Expr.cast .uint256 $s))
+  if stx.raw.getKind == ``bytesLenE then
+    let (l, s) ← transExpr c ⟨stx.raw[2]⟩
+    return (← `((Charter.UIntN.ofNat ($l).size : Charter.UInt256)),
+      ← `(Charter.Sol.Expr.member $s "length"))
   if stx.raw.getKind == ``arrayE then
     let parts ← (exprArgs stx.raw[2]).mapM (transExpr c)
     return (← `(Charter.Static.mk [$(parts.map (·.1)),*]),
@@ -401,6 +429,8 @@ def transRhs (c : Ctx) (x : Ident) (ty : Term) (rhs₀ : Syntax) :
     return (← `(Charter.Contract.timestamp), #[← decl (← `(Charter.Sol.Expr.timestamp))])
   else if k == ``gasPriceR then
     return (← `(Charter.Contract.gasPrice), #[← decl (← `(Charter.Sol.Expr.gasPrice))])
+  else if k == ``msgValueR then
+    return (← `(Charter.Contract.msgValue), #[← decl (← `(Charter.Sol.Expr.msgValue))])
   else if k == ``addR then
     let ((la, sa), (lb, sb), e) ← arith c rhs
     return (← `(Charter.Contract.addChecked $la $lb $(c.err e)),
@@ -432,6 +462,13 @@ def transRhs (c : Ctx) (x : Ident) (ty : Term) (rhs₀ : Syntax) :
     let ((lt, st), (ld, sd), e) ← arith c rhs
     return (← `(Charter.Contract.extCall $lt $ld $(c.err e)),
       #[← `(Charter.Sol.Stmt.extCall $(strLit x) $st $sd $(strLit e))])
+  else if k == ``callValueR then
+    let (lt, st) ← transExpr c ⟨rhs[1]⟩
+    let (lv, sv) ← transExpr c ⟨rhs[2]⟩
+    let (ld, sd) ← transExpr c ⟨rhs[3]⟩
+    let e : Ident := ⟨rhs[4]⟩
+    return (← `(Charter.Contract.callValue $lt $lv $ld $(c.err e)),
+      #[← `(Charter.Sol.Stmt.extCallValue $(strLit x) $st $sv $sd $(strLit e))])
   else if k == ``staticR then
     let ((lt, st), (ld, sd), e) ← arith c rhs
     return (← `(Charter.Contract.extCall $lt $ld $(c.err e)),
@@ -456,6 +493,21 @@ def transRhs (c : Ctx) (x : Ident) (ty : Term) (rhs₀ : Syntax) :
       #[← `(Charter.Sol.Stmt.staticCall $(strLit x) $st
           (Charter.Sol.Expr.encodeWithSelector $ssel $(← quoteList (parts.map (·.2))))
           $(strLit e))])
+  else if k == ``hasCodeR then
+    let (la, sa) ← transExpr c ⟨rhs[1]⟩
+    let codeLen ← `(Charter.Sol.Expr.member (Charter.Sol.Expr.member $sa "code") "length")
+    return (← `(Charter.Contract.hasCode $la),
+      #[← decl (← `(Charter.Sol.Expr.binOp Charter.Sol.BinOp.gt $codeLen (Charter.Sol.Expr.lit 0)))])
+  else if k == ``ecrecoverR then
+    let (ld, sd) ← transExpr c ⟨rhs[1]⟩
+    let (lv, sv) ← transExpr c ⟨rhs[2]⟩
+    let (lr, sr) ← transExpr c ⟨rhs[3]⟩
+    let (ls, ss) ← transExpr c ⟨rhs[4]⟩
+    return (← `(Charter.Contract.ecrecover $ld $lv $lr $ls),
+      #[← decl (← `(Charter.Sol.Expr.call "ecrecover" [$sd, $sv, $sr, $ss]))])
+  else if k == ``staticSelTryR then
+    throwErrorAt rhs
+      "contract: tryStaticcallSelector is a statement RHS only valid in `let (ok, out) ← …`"
   else if k == ``indexR then
     let xsId : Ident := ⟨rhs[1]⟩
     let (li, si) ← transExpr c ⟨rhs[2]⟩
@@ -741,6 +793,34 @@ partial def transStmt (c : Ctx) (stx : TSyntax `charter_stmt) :
     return (#[(none, ← `($leanFn:ident $(mkIdent `im) $(parts.map (·.1))*))],
       #[← `(Charter.Sol.Stmt.exprStmt
         (Charter.Sol.Expr.call $(strLit fn) $(← quoteList (parts.map (·.2)))))])
+  else if k == ``letPairS then
+    let okId : Ident := ⟨s[2]⟩
+    let okTy : Term := ⟨s[4]⟩
+    let outId : Ident := ⟨s[6]⟩
+    let outTy : Term := ⟨s[8]⟩
+    let rhs := unchoice s[11]
+    unless rhs.getKind == ``staticSelTryR do
+      throwErrorAt rhs "contract: a `let (…, …) ←` statement only supports `tryStaticcallSelector`"
+    let (lt, st) ← transExpr c ⟨rhs[1]⟩
+    let (lsel, ssel) ← transExpr c ⟨rhs[2]⟩
+    let parts ← (exprArgs rhs[4]).mapM (transExpr c)
+    let argsData ← `(Charter.abiTuple [$(← parts.mapM fun (l, _) => `(Charter.AbiType.part $l)),*])
+    let tmp := mkIdent (okId.getId.appendAfter "AndOut")
+    return (#[
+        (some (tmp, ← `(Bool × ByteArray)),
+          ← `(Charter.Contract.tryStaticCallSelector $lt $lsel $argsData)),
+        (some (okId, okTy), ← `(pure $tmp.1)),
+        (some (outId, outTy), ← `(pure $tmp.2))],
+      #[← `(Charter.Sol.Stmt.tryStaticCall $(strLit okId) $(strLit outId) $st
+          (Charter.Sol.Expr.encodeWithSelector $ssel $(← quoteList (parts.map (·.2)))))])
+  else if k == ``ifElseS then
+    let (lc, sc) ← transExpr c ⟨s[1]⟩
+    let (leanT, solT) ← transBlock c (s[3].getArgs.map (⟨·⟩))
+    let (leanE, solE) ← transBlock c (s[7].getArgs.map (⟨·⟩))
+    let tTerm ← foldSteps leanT
+    let eTerm ← foldSteps leanE
+    return (#[(none, ← `(if $lc then $tTerm else $eTerm))],
+      #[← `(Charter.Sol.Stmt.ifThenElse $sc $(← quoteList solT) $(← quoteList solE))])
   else
     match stx with
     | `(charter_stmt| let $x : $ty ← $rhs) => do
@@ -774,26 +854,34 @@ end
 /-! ## Mutability -/
 
 /-- The Solidity mutability that a statement needs: 0 for `pure`, 1 for `view`, 2 for a state
-change. A write, an event, a token call (including `tokenTransfer`) and an external call (`call`,
-`callSelector`) change state; a storage read, `caller`, `selfAddress`, `chainId`, `timestamp`,
-`gasPrice`, a static call (`staticcall`, `staticcallSelector`) and a reference to an immutable
-read it; a library call is `pure` (a declared library's stub is `public pure`); an internal call
-needs what the callee needs (`known`, the functions declared before it), and an unknown callee
-changes state. -/
-partial def mutLevel (imms : Array Name) (known : Array (Name × Nat)) (s₀ : Syntax) : Nat :=
+change. A write, an event, a token call (including `tokenTransfer`), `callValue` and an external
+call (`call`, `callSelector`) change state; a storage read, `caller`, `selfAddress`, `chainId`,
+`timestamp`, `gasPrice`, `msgValue`, `hasCode`, a non-reverting `tryStaticcallSelector`, a static
+call (`staticcall`, `staticcallSelector`) and a reference to an immutable read it; a library call
+is `pure` unless the library declared that function `view` (a declared library's stub is `public
+pure`/`public view` to match); `ecrecover` is `pure`; an internal call needs what the callee needs
+(`known`, the functions declared before it), and an unknown callee changes state. -/
+partial def mutLevel (imms : Array Name) (known : Array (Name × Nat))
+    (libViews : Array (String × Bool)) (s₀ : Syntax) : Nat :=
   let s := unchoice s₀
   let k := s.getKind
   let here : Nat :=
     if k == ``writeS || k == ``writeAtS || k == ``emitS || k == ``transferS
-        || k == ``tokenTransferS || k == ``callR || k == ``callSelR || k == ``arrWriteS then 2
+        || k == ``tokenTransferS || k == ``callR || k == ``callSelR || k == ``arrWriteS
+        || k == ``callValueR then 2
     else if k == ``readR || k == ``readAtR || k == ``callerR || k == ``selfR || k == ``arrReadR
-        || k == ``chainIdR || k == ``timestampR || k == ``gasPriceR then 1
+        || k == ``chainIdR || k == ``timestampR || k == ``gasPriceR || k == ``msgValueR
+        || k == ``hasCodeR || k == ``staticSelTryR then 1
     else if k == ``fnR || k == ``callS then
       ((known.find? (·.1 == s[0].getId)).map (·.2)).getD 2
     else if s.isIdent && imms.contains s.getId then 1
     else if k == ``staticR || k == ``staticSelR then 1
+    else if k == ``libR then
+      if (libViews.find? fun (name, _) => name == s!"{s[1].getId}.{s[2].getId}").map (·.2)
+          |>.getD false
+      then 1 else 0
     else 0
-  s.getArgs.foldl (fun acc a => max acc (mutLevel imms known a)) here
+  s.getArgs.foldl (fun acc a => max acc (mutLevel imms known libViews a)) here
 
 /-! ## The command -/
 
@@ -807,6 +895,11 @@ def elabCommandText (text : String) : CommandElabM Unit := do
 /-- The binders of a function or an event. -/
 def binders (bs : Array Syntax) : Array (Ident × Term) :=
   bs.map fun b => (⟨b[1]⟩, ⟨b[3]⟩)
+
+/-- The binders of an event: its name, its type, and whether it is `indexed`. -/
+def eventBinders (bs : Array Syntax) : Array (Ident × Term × Bool) :=
+  bs.map fun b =>
+    if b.getArgs.size == 6 then (⟨b[2]⟩, ⟨b[4]⟩, true) else (⟨b[1]⟩, ⟨b[3]⟩, false)
 
 @[command_elab contractCmd]
 def elabContract : CommandElab := fun stx => do
@@ -824,13 +917,15 @@ def elabContract : CommandElab := fun stx => do
     s!"  {x.getId} : {ty.raw.reprint.getD (toString ty.raw)}\n")
   elabCommandText s!"structure {ns ++ `Immutables} where\n{fieldText}"
   -- The constants: one Lean definition each.
-  let consts : Array (Ident × Term × TSyntax `num) := decls.filterMap fun d =>
-    if d.getKind == ``constD then some (⟨d[1]⟩, ⟨d[3]⟩, ⟨d[5]⟩) else none
-  for (x, ty, n) in consts do
+  let consts : Array (Ident × Term × TSyntax `num × Bool) := decls.filterMap fun d =>
+    if d.getKind == ``constD then some (⟨d[2]⟩, ⟨d[4]⟩, ⟨d[6]⟩, !d[0].isNone) else none
+  for (x, ty, n, _) in consts do
     elabCommand (← `(def $(mkIdent (ns ++ x.getId)) : $ty := $n))
   let structs ← IO.mkRef ({} : StructTable)
   let libNames : Array Name := decls.filterMap fun d =>
-    if d.getKind == ``libD then some d[1].getId else none
+    if d.getKind == ``libD then some d[2].getId else none
+  let libViews : Array (String × Bool) := decls.filterMap fun d =>
+    if d.getKind == ``libD then some (s!"{d[2].getId}.{d[3].getId}", !d[1].isNone) else none
   let ctx : Ctx := { cname := ns, storage, errors, immutables := imms.map (·.1.getId), structs,
                      libraries := libNames, constants := consts.map (·.1.getId) }
   let mut solFns : Array Term := #[]
@@ -839,11 +934,12 @@ def elabContract : CommandElab := fun stx => do
   let mut libGroups : Array (String × Array Term) := #[]
   let mut ctorParamsExtra : Array Term := #[]
   let mut ctorBodyExtra : Array Term := #[]
+  let mut hasReceiveFlag : Bool := false
   for d in decls do
     if d.getKind == ``eventD then
       let ev : Ident := ⟨d[1]⟩
-      let params ← liftTermElabM <| (binders d[2].getArgs).mapM fun (x, ty) => do
-        quoteParam x.getId.toString (← elabSolType ctx ty)
+      let params ← liftTermElabM <| (eventBinders d[2].getArgs).mapM fun (x, ty, indexed) => do
+        quoteEventParam x.getId.toString (← elabSolType ctx ty) indexed
       let paramList ← liftTermElabM <| quoteList params
       solEvents := solEvents.push (← liftTermElabM
         `(({ name := $(strLit ev), params := $paramList } : Charter.Sol.EventDecl)))
@@ -861,25 +957,33 @@ def elabContract : CommandElab := fun stx => do
         quoteParam x.getId.toString (← elabSolType ctx ty))
       ctorBodyExtra := ctorBodyExtra ++ solBody
     else if d.getKind == ``libD then
-      -- library L fn (input : T) : R; two decls of the same L merge into one `library` block
-      -- (`Sol.LibraryDecl.functions`), in declaration order.
-      let lib : Ident := ⟨d[1]⟩
-      let fn : Ident := ⟨d[2]⟩
+      -- library (view)? L fn (p1 : T1) ... : R; two decls of the same L merge into one
+      -- `library` block (`Sol.LibraryDecl.functions`), in declaration order.
+      let isView := !d[1].isNone
+      let lib : Ident := ⟨d[2]⟩
+      let fn : Ident := ⟨d[3]⟩
+      let bs := binders d[4].getArgs
       let fnTerm ← liftTermElabM do
-        let pty ← quoteType (← elabSolType ctx ⟨d[6]⟩)
-        let rty ← quoteType (← elabSolType ctx ⟨d[9]⟩)
-        `(({ function := $(strLit fn), param := $pty, result := $rty } : Charter.Sol.LibraryFn))
+        let params ← bs.mapM fun (px, pty) => do quoteParam px.getId.toString (← elabSolType ctx pty)
+        let paramList ← quoteList params
+        let rty ← quoteType (← elabSolType ctx ⟨d[6]⟩)
+        let viewTerm : Term ← if isView then `(true) else `(false)
+        `(({ function := $(strLit fn), params := $paramList, result := $rty, view := $viewTerm } :
+            Charter.Sol.LibraryFn))
       let name := lib.getId.toString
       match libGroups.findIdx? (·.1 == name) with
       | some i => libGroups := libGroups.set! i (name, libGroups[i]!.2.push fnTerm)
       | none => libGroups := libGroups.push (name, #[fnTerm])
     else if d.getKind == ``fnD then
-      -- [internal] function f binders [: R] { body }
+      -- (internal)? (payable)? function f binders [: R] { body }
       let internal := !d[0].isNone
-      let fn : Ident := ⟨d[2]⟩
-      let bs := binders d[3].getArgs
-      let ret : Option Term := if d[4].isNone then none else some ⟨d[4][1]⟩
-      let body : Array (TSyntax `charter_stmt) := d[6].getArgs.map (⟨·⟩)
+      let payable := !d[1].isNone
+      unless !(internal && payable) do
+        throwErrorAt d "contract: a function is at most one of `internal` and `payable`"
+      let fn : Ident := ⟨d[3]⟩
+      let bs := binders d[4].getArgs
+      let ret : Option Term := if d[5].isNone then none else some ⟨d[5][1]⟩
+      let body : Array (TSyntax `charter_stmt) := d[7].getArgs.map (⟨·⟩)
       let retTy ← match ret with
         | some r => pure r
         | none => `(Unit)
@@ -899,12 +1003,18 @@ def elabContract : CommandElab := fun stx => do
         let bodyList ← quoteList solBody
         let paramList ← quoteList params
         let level := body.foldl (fun acc st =>
-          max acc (mutLevel (imms.map (·.1.getId)) known st.raw)) 0
-        let mutLit := Syntax.mkStrLit (if level == 0 then "pure" else if level == 1 then "view" else "")
-        `(({ name := $(strLit fn), vis := $vis, params := $paramList, body := $bodyList, result := $retSol, mutability := $mutLit } : Charter.Sol.Function))
+          max acc (mutLevel (imms.map (·.1.getId)) known libViews st.raw)) 0
+        let mutLit := Syntax.mkStrLit
+          (if payable then "" else if level == 0 then "pure" else if level == 1 then "view" else "")
+        let payableTerm : Term ← if payable then `(true) else `(false)
+        `(({ name := $(strLit fn), vis := $vis, params := $paramList, body := $bodyList,
+             result := $retSol, mutability := $mutLit, payable := $payableTerm } :
+            Charter.Sol.Function))
       solFns := solFns.push solFn
       known := known.push (fn.getId,
-        body.foldl (fun acc st => max acc (mutLevel (imms.map (·.1.getId)) known st.raw)) 0)
+        body.foldl (fun acc st => max acc (mutLevel (imms.map (·.1.getId)) known libViews st.raw)) 0)
+    else if d.getKind == ``receiveD then
+      hasReceiveFlag := true
   -- The storage variables, the immutables, the constructor, the errors and the structs.
   let solDef ← liftTermElabM do
     let env ← getEnv
@@ -916,9 +1026,11 @@ def elabContract : CommandElab := fun stx => do
     let immVars ← imms.mapM fun (x, ty) => do
       let sty ← quoteType (← elabSolType ctx ty)
       `(({ name := $(strLit x), ty := $sty, immutable := true } : Charter.Sol.StateVar))
-    let constVars ← consts.mapM fun (x, ty, n) => do
+    let constVars ← consts.mapM fun (x, ty, n, pub) => do
       let sty ← quoteType (← elabSolType ctx ty)
-      `(({ name := $(strLit x), ty := $sty, value := some $n } : Charter.Sol.StateVar))
+      let pubTerm : Term ← if pub then `(true) else `(false)
+      `(({ name := $(strLit x), ty := $sty, value := some $n, isPublic := $pubTerm } :
+          Charter.Sol.StateVar))
     let ctorParams ← imms.mapM fun (x, ty) => do
       quoteParam (x.getId.toString ++ "_") (← elabSolType ctx ty)
     let ctorAssigns ← imms.mapM fun (x, _) =>
@@ -955,6 +1067,7 @@ def elabContract : CommandElab := fun stx => do
           Charter.Sol.LibraryDecl))
     let libList ← quoteList libDecls
     let fnList ← quoteList solFns
+    let hasReceiveTerm : Term ← if hasReceiveFlag then `(true) else `(false)
     `(({ name := $nameLit
          license := "UNLICENSED"
          enums := $enumList
@@ -966,7 +1079,8 @@ def elabContract : CommandElab := fun stx => do
          stateVars := $varList
          ctorParams := $ctorParamList
          ctorBody := $ctorBodyList
-         functions := $fnList } : Charter.Sol.Contract))
+         functions := $fnList
+         hasReceive := $hasReceiveTerm } : Charter.Sol.Contract))
   elabCommand (← `(def $(mkIdent (ns ++ `sol)) : Charter.Sol.Contract := $solDef))
 
 end Charter.Command
