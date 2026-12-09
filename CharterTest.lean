@@ -10,3 +10,5 @@ import CharterTest.Bytes32Address
 import CharterTest.SelectorCall
 import CharterTest.HubCustodian
 import CharterTest.NitroAuth
+import CharterTest.MachineTest
+import CharterTest.ImplementsTest

@@ -28,7 +28,7 @@ dependency, the dependency is Armada's own deployed code (armada-poc), not armad
 | Path | Content |
 |---|---|
 | `Charter.lean` | the root module |
-| `Charter/` | one module for each part of the DSL: `Contract.lean` (the `Contract` monad and the constructs), `Sol.lean` (the Solidity syntax tree and its printer), `Command.lean` (the `contract` command) |
+| `Charter/` | one module for each part of the DSL: `Contract.lean` (the `Contract` monad and the constructs), `Sol.lean` (the Solidity syntax tree and its printer), `Command.lean` (the `contract` command), `Machine.lean` (the `machine` command and the generic `Charter.Machine`/`Reachable`), `Implements.lean` (the `implements … via` command) |
 | `CharterTest/` | the tests of the commands; `lake build` builds them |
 | `Tools/Decls.lean` | the oracle entrypoint `decls` (`scripts/decls.sh`) |
 | `glossary.md` | the terms of this repository |
