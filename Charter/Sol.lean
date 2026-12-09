@@ -36,7 +36,7 @@ checks around an `unchecked` block. -/
 inductive BinOp where
   | add | sub | mul | div | mod
   | lt | le | gt | ge | eq | ne
-  | and | or
+  | and | or | bitOr
   deriving Repr, BEq
 
 /-- An expression. -/
@@ -82,6 +82,8 @@ inductive Expr where
   | bytes4Lit (n : Nat)
   /-- `abi.encodeWithSelector(sel, args)`: a selector-prefixed call's calldata. -/
   | encodeWithSelector (sel : Expr) (args : List Expr)
+  /-- `(uint256(1) << e)`: the bit `e` alone, set (used to build a bitmask). -/
+  | shl (e : Expr)
   deriving Repr, Inhabited
 
 /-- A statement. -/
@@ -245,19 +247,23 @@ def SolType.print : SolType → String
   | .dynArray e => s!"{e.print}[]"
   | .named n => n
 
-/-- Whether a value of the type needs a data location (`memory`) as a local or a parameter. -/
-def SolType.isReference : SolType → Bool
-  | .bytes | .string | .array .. | .dynArray _ | .named _ => true
+/-- Whether a value of the type needs a data location (`memory`) as a local or a parameter:
+every reference type except an enum (Solidity's enums are value types, like `uint`/`bool`,
+needing no location) — `enumNames` is the emitting contract's own enum names, since a bare
+`SolType.named` does not otherwise say whether it names a struct or an enum. -/
+def SolType.isReference (enumNames : List String) : SolType → Bool
+  | .bytes | .string | .array .. | .dynArray _ => true
+  | .named n => !enumNames.contains n
   | _ => false
 
 /-- The type with its data location, for a local or a parameter. -/
-def SolType.printLocal (t : SolType) : String :=
-  if t.isReference then s!"{t.print} memory" else t.print
+def SolType.printLocal (enumNames : List String) (t : SolType) : String :=
+  if t.isReference enumNames then s!"{t.print} memory" else t.print
 
 def BinOp.print : BinOp → String
   | .add => "+" | .sub => "-" | .mul => "*" | .div => "/" | .mod => "%"
   | .lt => "<" | .le => "<=" | .gt => ">" | .ge => ">=" | .eq => "==" | .ne => "!="
-  | .and => "&&" | .or => "||"
+  | .and => "&&" | .or => "||" | .bitOr => "|"
 
 /-- The hex digits of `n`, zero-padded on the left to at least `digits` long (lowercase, no `0x`
 prefix): the literal form Solidity needs for a fixed-size value such as a selector or a
@@ -292,19 +298,21 @@ partial def Expr.print : Expr → String
   | .bytes4Lit n => s!"bytes4(0x{hexPad n 8})"
   | .encodeWithSelector sel args =>
     s!"abi.encodeWithSelector({", ".intercalate (sel.print :: args.map Expr.print)})"
+  | .shl e => s!"(uint256(1) << {e.print})"
 
-partial def Stmt.print (ind : String) : Stmt → String
-  | .decl t n v => s!"{ind}{t.printLocal} {n} = {v.print};\n"
+partial def Stmt.print (enumNames : List String) (ind : String) : Stmt → String
+  | .decl t n v => s!"{ind}{t.printLocal enumNames} {n} = {v.print};\n"
   | .assign l v => s!"{ind}{l.print} = {v.print};\n"
   | .uncheckedAssign l v => s!"{ind}unchecked \{ {l.print} = {v.print}; }\n"
   | .requireErr c e => s!"{ind}if (!({c.print})) revert {e}();\n"
   | .revertErr e => s!"{ind}revert {e}();\n"
   | .emit ev args => s!"{ind}emit {ev}({", ".intercalate (args.map Expr.print)});\n"
   | .ifThen c body =>
-    s!"{ind}if ({c.print}) \{\n" ++ String.join (body.map (Stmt.print (ind ++ "    "))) ++ s!"{ind}}\n"
+    s!"{ind}if ({c.print}) \{\n"
+      ++ String.join (body.map (Stmt.print enumNames (ind ++ "    "))) ++ s!"{ind}}\n"
   | .forLoop i n body =>
     s!"{ind}for (uint256 {i} = 0; {i} < {n.print}; ++{i}) \{\n"
-      ++ String.join (body.map (Stmt.print (ind ++ "    "))) ++ s!"{ind}}\n"
+      ++ String.join (body.map (Stmt.print enumNames (ind ++ "    "))) ++ s!"{ind}}\n"
   | .tokenCall fn tok args e =>
     s!"{ind}if (!IERC20({tok.print}).{fn}({", ".intercalate (args.map Expr.print)})) revert {e}();\n"
   | .extCall out tgt d e =>
@@ -314,8 +322,9 @@ partial def Stmt.print (ind : String) : Stmt → String
     s!"{ind}(bool {out}Ok, bytes memory {out}) = {tgt.print}.staticcall({d.print});\n"
       ++ s!"{ind}if (!{out}Ok) revert {e}();\n"
   | .ifThenElse c t e =>
-    s!"{ind}if ({c.print}) \{\n" ++ String.join (t.map (Stmt.print (ind ++ "    ")))
-      ++ s!"{ind}} else \{\n" ++ String.join (e.map (Stmt.print (ind ++ "    "))) ++ s!"{ind}}\n"
+    s!"{ind}if ({c.print}) \{\n" ++ String.join (t.map (Stmt.print enumNames (ind ++ "    ")))
+      ++ s!"{ind}} else \{\n" ++ String.join (e.map (Stmt.print enumNames (ind ++ "    ")))
+      ++ s!"{ind}}\n"
   | .extCallValue out tgt v d e =>
     s!"{ind}(bool {out}Ok, bytes memory {out}) = {tgt.print}.call\{value: {v.print}}({d.print});\n"
       ++ s!"{ind}if (!{out}Ok) revert {e}();\n"
@@ -324,17 +333,18 @@ partial def Stmt.print (ind : String) : Stmt → String
   | .exprStmt e => s!"{ind}{e.print};\n"
   | .ret e => s!"{ind}return {e.print};\n"
 
-def Param.print (p : Param) : String := s!"{p.ty.printLocal} {p.name}"
+def Param.print (enumNames : List String) (p : Param) : String :=
+  s!"{p.ty.printLocal enumNames} {p.name}"
 
-def Function.print (f : Function) : String :=
+def Function.print (enumNames : List String) (f : Function) : String :=
   let vis := if f.vis == .external then "external" else "internal"
   let payableStr := if f.payable then " payable" else ""
   let ret := match f.result with
-    | some t => s!" returns ({t.printLocal})"
+    | some t => s!" returns ({t.printLocal enumNames})"
     | none => ""
   let modifier := if f.mutability.isEmpty then "" else " " ++ f.mutability
-  s!"    function {f.name}({", ".intercalate (f.params.map Param.print)}) {vis}{payableStr}{modifier}{ret} \{\n"
-    ++ String.join (f.body.map (Stmt.print "        ")) ++ "    }\n"
+  s!"    function {f.name}({", ".intercalate (f.params.map (Param.print enumNames))}) {vis}{payableStr}{modifier}{ret} \{\n"
+    ++ String.join (f.body.map (Stmt.print enumNames "        ")) ++ "    }\n"
 
 def StateVar.print (v : StateVar) : String :=
   match v.value with
@@ -350,9 +360,10 @@ def StateVar.print (v : StateVar) : String :=
 
 /-- The source text of the contract file. -/
 def Contract.print (c : Contract) : String :=
+  let enumNames := c.enums.map (·.name)
   let ifaces := String.join (c.interfaces.map fun i =>
     s!"interface {i.name} \{\n" ++ String.join (i.functions.map fun (fn, ps) =>
-      s!"    function {fn}({", ".intercalate (ps.map Param.print)}) external returns (bool);\n")
+      s!"    function {fn}({", ".intercalate (ps.map (Param.print enumNames))}) external returns (bool);\n")
       ++ "}\n\n")
   let libFn (name : String) (f : LibraryFn) : String :=
     let mutKind := if f.view then "view" else "pure"
@@ -361,7 +372,7 @@ def Contract.print (c : Contract) : String :=
     -- otherwise touches nothing, which solc would flag).
     let viewTouch := if f.view then "        block.timestamp;\n" else ""
     let silence := String.join (f.params.map fun p => s!"        ({p.name});\n")
-    s!"    function {f.function}({", ".intercalate (f.params.map Param.print)}) public {mutKind} returns ({f.result.printLocal}) \{\n"
+    s!"    function {f.function}({", ".intercalate (f.params.map (Param.print enumNames))}) public {mutKind} returns ({f.result.printLocal enumNames}) \{\n"
       ++ silence ++ viewTouch ++ s!"        revert(\"{name}: library not linked\");\n    }\n"
   let libs := String.join (c.libraries.map fun l =>
     s!"library {l.name} \{\n" ++ String.join (l.functions.map (libFn l.name)) ++ "}\n\n")
@@ -375,10 +386,10 @@ def Contract.print (c : Contract) : String :=
     s!"    struct {s.name} \{\n" ++ String.join (s.fields.map fun p => s!"        {p.ty.print} {p.name};\n")
       ++ "    }\n")
   let vars := String.join (c.stateVars.map StateVar.print)
-  let ctor := s!"    constructor({", ".intercalate (c.ctorParams.map Param.print)}) \{\n"
-    ++ String.join (c.ctorBody.map (Stmt.print "        ")) ++ "    }\n"
+  let ctor := s!"    constructor({", ".intercalate (c.ctorParams.map (Param.print enumNames))}) \{\n"
+    ++ String.join (c.ctorBody.map (Stmt.print enumNames "        ")) ++ "    }\n"
   let receive := if c.hasReceive then "    receive() external payable {}\n" else ""
-  let fns := String.join (c.functions.map fun f => "\n" ++ f.print)
+  let fns := String.join (c.functions.map fun f => "\n" ++ Function.print enumNames f)
   s!"// SPDX-License-Identifier: {c.license}\npragma solidity 0.8.31;\n\n{ifaces}{libs}"
     ++ s!"contract {c.name} \{\n{errors}{events}{enums}{structs}{vars}\n{ctor}{receive}{fns}}\n"
 

@@ -160,6 +160,12 @@ def mulmod (a b m : UInt256) : UInt256 :=
 def addmod (a b m : UInt256) : UInt256 :=
   ⟨⟨(a.val.val + b.val.val) % m.val.val % 2 ^ 256, Nat.mod_lt _ (Nat.two_pow_pos 256)⟩⟩
 
+/-- Bitwise OR of two equal-width words (Solidity `a | b`): the number whose bits are the union
+of `a`'s and `b`'s, always below `2^n` (a defensive `mod` keeps the result in range the same way
+`mulmod`/`addmod` do, though OR of two values below `2^n` never needs to reduce). -/
+def UIntN.lor (a b : UIntN n) : UIntN n :=
+  ⟨⟨Nat.lor a.val.val b.val.val % 2 ^ n, Nat.mod_lt _ (Nat.two_pow_pos n)⟩⟩
+
 /-- Values that share one storage slot, read and written together. -/
 structure Packed (α : Type) where
   val : α
@@ -186,9 +192,13 @@ instance [Inhabited α] : Inhabited (Packed α) := ⟨⟨default⟩⟩
 def wordBytes (n : Nat) : ByteArray :=
   ⟨(Array.range 32).map fun i => (n / 2 ^ (8 * (31 - i)) % 256).toUInt8⟩
 
-/-- The number that a 32-byte word holds, or `none` when the input is not 32 bytes long. -/
+/-- The number the first 32 bytes of `b` hold as a big-endian word, or `none` when `b` is
+shorter than one word: real `abi.decode` of a single scalar likewise only needs the buffer hold
+at least one word, tolerating any trailing bytes (such as a return value's later tuple
+components, read this way by `abiFieldAt` below). -/
 def wordValue (b : ByteArray) : Option Nat :=
-  if b.size = 32 then some (b.data.foldl (fun acc x => acc * 256 + x.toNat) 0) else none
+  if b.size ≥ 32 then some ((b.extract 0 32).data.foldl (fun acc x => acc * 256 + x.toNat) 0)
+  else none
 
 /-- The big-endian 4-byte form of `n mod 2^32`, left-aligned in a 32-byte word and padded with
 zeros on the right, the ABI head of a `bytes4` (the Solidity ABI specification: a fixed-size
@@ -196,10 +206,10 @@ zeros on the right, the ABI head of a `bytes4` (the Solidity ABI specification: 
 def bytes4Bytes (n : Nat) : ByteArray :=
   ⟨(Array.range 4).map fun i => (n / 2 ^ (8 * (3 - i)) % 256).toUInt8⟩ ++ ⟨Array.replicate 28 0⟩
 
-/-- The number the first 4 bytes of a 32-byte `bytes4` ABI word hold, or `none` when the input is
-not 32 bytes long. -/
+/-- The number the first 4 bytes of a `bytes4` ABI word hold, or `none` when the input is
+shorter than one word (see `wordValue`). -/
 def bytes4Value (b : ByteArray) : Option Nat :=
-  if b.size = 32 then some ((b.data.extract 0 4).foldl (fun acc x => acc * 256 + x.toNat) 0)
+  if b.size ≥ 32 then some ((b.data.extract 0 4).foldl (fun acc x => acc * 256 + x.toNat) 0)
   else none
 
 /-- A type that crosses the ABI boundary: its Solidity type name, whether its ABI encoding is
@@ -230,23 +240,60 @@ def abiTuple (parts : List (Bool × ByteArray)) : ByteArray :=
 def padTo32 (b : ByteArray) : ByteArray :=
   b ++ ⟨Array.replicate ((32 - b.size % 32) % 32) 0⟩
 
+/-- The byte range an ABI tuple's field at `headOffset` occupies in `b`: the head word itself
+when the field's type is static (every static scalar `AbiType` instance in this library takes
+exactly one word), or the tail its head's offset word points to, when the type is dynamic (the
+Solidity ABI specification, "Formal Specification of the Encoding" — the head/tail split
+`abiTuple` encodes, read back). `none` when the head, or (for a dynamic field) the tail its
+offset names, runs past `b`. -/
+def abiFieldAt (dyn : Bool) (headOffset : Nat) (b : ByteArray) : Option ByteArray :=
+  if headOffset + 32 ≤ b.size then
+    let head := b.extract headOffset (headOffset + 32)
+    if dyn then (wordValue head).bind fun off =>
+      if off ≤ b.size then some (b.extract off b.size) else none
+    else some head
+  else none
+
+/-- `n` elements of a uniform ABI type, back-to-back by their own one-word heads (Solidity's
+`T[]`/`T[n]` body, after any length word), starting at element index `i`: plain structural
+recursion on `n`, not `List.range`/`List.mapM` (needed for the `decide +kernel` proofs of a
+round trip through a nested dynamic array to reduce by the kernel's ordinary iota rule on a
+closed input). -/
+def decodeAbiElemsFrom (α : Type) [AbiType α] (b : ByteArray) : Nat → Nat → Option (List α)
+  | 0, _ => some []
+  | n + 1, i => do
+    let x ← (abiFieldAt (AbiType.dynamic α) (i * 32) b).bind AbiType.decode
+    let rest ← decodeAbiElemsFrom α b n (i + 1)
+    some (x :: rest)
+
+def decodeAbiElems (α : Type) [AbiType α] (n : Nat) (b : ByteArray) : Option (List α) :=
+  decodeAbiElemsFrom α b n 0
+
 instance : AbiType ByteArray where
   solidityName := "bytes"
   dynamic := true
   encode b := wordBytes b.size ++ padTo32 b
-  decode _ := none
+  decode b :=
+    if b.size < 32 then none else
+    (wordValue (b.extract 0 32)).bind fun n =>
+      if 32 + n ≤ b.size then some (b.extract 32 (32 + n)) else none
 
 instance : AbiType String where
   solidityName := "string"
   dynamic := true
   encode s := wordBytes s.toUTF8.size ++ padTo32 s.toUTF8
-  decode _ := none
+  decode b :=
+    if b.size < 32 then none else
+    (wordValue (b.extract 0 32)).bind fun n =>
+      if 32 + n ≤ b.size then String.fromUTF8? (b.extract 32 (32 + n)) else none
 
 instance [AbiType α] : AbiType (List α) where
   solidityName := s!"{AbiType.solidityName α}[]"
   dynamic := true
   encode xs := wordBytes xs.length ++ abiTuple (xs.map AbiType.part)
-  decode _ := none
+  decode b :=
+    if b.size < 32 then none else
+    (wordValue (b.extract 0 32)).bind fun n => decodeAbiElems α n (b.extract 32 b.size)
 
 instance [AbiType α] : AbiType (FixedArray n α) where
   solidityName := s!"{AbiType.solidityName α}[{n}]"
@@ -341,12 +388,14 @@ structure Env where
 structure Event where
   topics : List Bytes32
   data : ByteArray
+  deriving DecidableEq
 
 /-- The outcome of a contract function: a value, the new storage and the logs; or a revert
 with a custom-error value. A revert carries no string. -/
 inductive Result (σ ε α : Type) where
   | ok (a : α) (s : σ) (logs : List Event)
   | revert (e : ε)
+  deriving DecidableEq
 
 /-- Whether the outcome is a success. On a closed term the kernel decides it
 (`decide +kernel`), which gives a call's success without stating its post-state. -/
@@ -474,6 +523,34 @@ def libCall (fn : String) (data : ByteArray) (e : ε) : Contract σ ε ByteArray
 /-- Keccak-256 of `data` (Solidity `keccak256(data)`). -/
 def keccak (data : ByteArray) : Contract σ ε Bytes32 :=
   fun env s => .ok (env.ext.keccak data) s []
+
+/-- Whether `candidate` authorized `digest` signed by `(v, r, sig)`: as an EOA, when `ecrecover`
+recovers `candidate` itself; or, when `candidate` holds contract code, via EIP-1271
+(`candidate`'s `isValidSignature`-shaped `staticcall`, at selector `sel`, returning the magic
+value `magic`) — the two ways `armada-nitro`'s `NitroUtils.isAuthorizedBy` lets a participant
+authorize a message, built only from the same world hooks `ecrecover`/`hasCode`/
+`tryStaticCallSelector` read (`sel` and `magic` are parameters, so the construct names no
+particular protocol's selector or magic value); written as one flat function of `env`/`s`, not
+a `do`-composition of those three constructs, so the construct reduces directly (no `Contract`
+bind chain to unfold) for the evaluation lemma below.
+`sigBytes` is the caller's own encoding of the signature for the EIP-1271 call; this shallow
+model does not fix one packing of `v`/`r`/`sig` into it. -/
+def isAuthorizedBy (digest : Bytes32) (v : UIntN 8) (r sig : Bytes32) (candidate : Address)
+    (sel magic : Bytes4) (sigBytes : ByteArray) : Contract σ ε Bool :=
+  fun env s =>
+    .ok (env.ext.ecrecover digest v r sig == candidate || (env.ext.hasCode candidate &&
+        match env.ext.call candidate
+            (Bytes4.toBytes sel ++ abiTuple [AbiType.part digest, AbiType.part sigBytes]) with
+        | some out => (abiFieldAt false 0 out).bind AbiType.decode == some magic
+        | none => false)) s []
+
+/-- Parse a raw value into `Option α` by a zero sentinel: `none` when `raw` is the type's zero
+(`default`), `some raw` otherwise (design record `2026-11-24-pool-for-nitro.md` §2.3/D-b: "the
+parsed call is a typed value, not the ABI's tagged fields" — a value whose absence an ABI caller
+spells as the type's own zero, such as an optional `address`, parsed once at the edge into a real
+`Option`, rather than carried onward as a bare possibly-zero value and a separate tag). -/
+def optionOfZero [Inhabited α] [DecidableEq α] (raw : α) : Contract σ ε (Option α) :=
+  fun _ s => .ok (if raw = default then none else some raw) s []
 
 /-- Run `body` for each index below `n`, after a check that `n` is at most `bound`
 (design record §4: every loop has a declared bound). -/
@@ -643,6 +720,42 @@ theorem tryStaticCallSelector_none (target : Address) (sel : Bytes4) (args : Byt
     (tryStaticCallSelector target sel args : Contract σ ε (Bool × ByteArray)) env s
       = .ok (false, ByteArray.empty) s [] := by
   simp [tryStaticCallSelector, h]
+
+theorem decode_ok [AbiType α] (b : ByteArray) (e : ε) (a : α) (env : Env) (s : σ)
+    (h : AbiType.decode b = some a) :
+    (decode b e : Contract σ ε α) env s = .ok a s [] := by
+  simp [decode, h]
+
+theorem decode_revert [AbiType α] (b : ByteArray) (e : ε) (env : Env) (s : σ)
+    (h : AbiType.decode (α := α) b = none) :
+    (decode b e : Contract σ ε α) env s = .revert e := by
+  simp [decode, h]
+
+theorem isAuthorizedBy_eq (digest : Bytes32) (v : UIntN 8) (r sig : Bytes32) (candidate : Address)
+    (sel magic : Bytes4) (sigBytes : ByteArray) (env : Env) (s : σ) :
+    (isAuthorizedBy digest v r sig candidate sel magic sigBytes : Contract σ ε Bool) env s
+      = .ok (env.ext.ecrecover digest v r sig == candidate || (env.ext.hasCode candidate &&
+          match env.ext.call candidate
+              (Bytes4.toBytes sel ++ abiTuple [AbiType.part digest, AbiType.part sigBytes]) with
+          | some out => (abiFieldAt false 0 out).bind AbiType.decode == some magic
+          | none => false)) s [] := by
+  rfl
+
+theorem optionOfZero_none [Inhabited α] [DecidableEq α] (env : Env) (s : σ) :
+    (optionOfZero (default : α) : Contract σ ε (Option α)) env s = .ok none s [] := by
+  simp [optionOfZero]
+
+theorem optionOfZero_some [Inhabited α] [DecidableEq α] (raw : α) (h : raw ≠ default)
+    (env : Env) (s : σ) :
+    (optionOfZero raw : Contract σ ε (Option α)) env s = .ok (some raw) s [] := by
+  simp [optionOfZero, h]
+
+/-- A value parsed by `optionOfZero` round-trips back to the raw value under `getD default`: the
+Solidity side needs no separate representation for `Option` (`Command.lean` erases it to the
+payload's own type), because this identity holds regardless of which branch the value took. -/
+theorem optionOfZero_getD_eq [Inhabited α] [DecidableEq α] (raw : α) :
+    (if raw = default then (none : Option α) else some raw).getD default = raw := by
+  split <;> simp_all
 
 theorem msgValue_ok (env : Env) (s : σ) :
     (msgValue : Contract σ ε UInt256) env s = .ok env.value s [] := rfl

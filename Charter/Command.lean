@@ -55,6 +55,13 @@ syntax:max (name := uintWordE) &"uintWord" "(" charter_expr ")" : charter_expr
 syntax:max (name := selectorE) &"selector" "(" num ")" : charter_expr
 syntax:max (name := b32ToAddrE) &"bytes32ToAddress" "(" charter_expr ")" : charter_expr
 syntax:max (name := bytesLenE) &"bytesLen" "(" charter_expr ")" : charter_expr
+syntax:max (name := listLenE) &"listLen" "(" charter_expr ")" : charter_expr
+syntax:max (name := loopIndexE) &"loopIndex" ident : charter_expr
+syntax:max (name := pow2E) &"pow2" "(" charter_expr ")" : charter_expr
+syntax:max (name := bitOrE) &"bitOr" "(" charter_expr "," charter_expr ")" : charter_expr
+syntax:max (name := isSomeE) &"isSome" "(" ident ")" : charter_expr
+syntax:max (name := isNoneE) &"isNone" "(" ident ")" : charter_expr
+syntax:max (name := optionGetZeroE) &"optionGetZero" "(" ident ")" : charter_expr
 
 declare_syntax_cat charter_key
 syntax "[" charter_expr "]" : charter_key
@@ -96,6 +103,10 @@ syntax (name := callValueR) &"callValue" charter_expr:max charter_expr:max chart
 syntax (name := msgValueR) &"msgValue" : charter_rhs
 syntax (name := staticSelTryR) &"tryStaticcallSelector" charter_expr:max charter_expr:max
   "(" charter_expr,* ")" : charter_rhs
+syntax (name := isAuthR) &"isAuthorizedBy" charter_expr:max charter_expr:max charter_expr:max
+  charter_expr:max charter_expr:max charter_expr:max charter_expr:max charter_expr:max :
+  charter_rhs
+syntax (name := optZeroR) &"optionOfZero" charter_expr:max : charter_rhs
 
 declare_syntax_cat charter_stmt (behavior := both)
 syntax "let " ident " : " term:max " ← " charter_rhs : charter_stmt
@@ -179,6 +190,12 @@ partial def solType (structs : IO.Ref StructTable) (ty : Expr) : MetaM Sol.SolTy
   | some ``ByteArray => return .bytes
   | some ``String => return .string
   | some ``List => return .dynArray (← solType structs args[0]!)
+  | some ``Option =>
+    -- `Option T` erases to `T`'s own Solidity type: the DSL's `optionOfZero`/`isSome`/`isNone`
+    -- parse a zero-sentinel raw value into a real `Option` once, at the edge, but Solidity
+    -- never carries a separate representation for the absence (design record
+    -- `2026-11-24-pool-for-nitro.md` §2.3/D-b: no tagged-untyped payload downstream).
+    solType structs args[0]!
   | some ``Charter.Mapping => return .mapping (← solType structs args[0]!) (← solType structs args[1]!)
   | some ``Charter.FixedArray =>
     let some n ← evalNat args[0]! |>.run
@@ -230,6 +247,18 @@ partial def quoteType : Sol.SolType → TermElabM Term
   | .dynArray e => do `(Charter.Sol.SolType.dynArray $(← quoteType e))
   | .named n => `(Charter.Sol.SolType.named $(Syntax.mkStrLit n))
 
+/-- The zero literal of an ABI scalar type, Solidity-typed (Solidity needs an explicit cast for
+a zero compared against `address`/`bytes32`/`bytes4`): the comparison `isSome`/`isNone` build
+against an `Option`'s erased payload (`solType`'s `Option` case above). -/
+def zeroExprTerm : Sol.SolType → TermElabM Term
+  | .address => `(Charter.Sol.Expr.cast .address (Charter.Sol.Expr.lit 0))
+  | .bytes32 => `(Charter.Sol.Expr.cast .bytes32 (Charter.Sol.Expr.lit 0))
+  | .bytes4 => `(Charter.Sol.Expr.bytes4Lit 0)
+  | .uint256 => `(Charter.Sol.Expr.lit 0)
+  | .uint _ => `(Charter.Sol.Expr.lit 0)
+  | .bool => `(Charter.Sol.Expr.litBool false)
+  | t => throwError "contract: Option has no zero sentinel for Solidity type {repr t}"
+
 def quoteParam (name : String) (ty : Sol.SolType) : TermElabM Term := do
   `(({ name := $(Syntax.mkStrLit name), ty := $(← quoteType ty) } : Charter.Sol.Param))
 
@@ -253,6 +282,11 @@ structure Ctx where
   libraries : Array Name
   /-- The constants the contract declares (`constant N : T := n`): `C.N` in Lean. -/
   constants : Array Name := #[]
+  /-- The Solidity payload type of each local bound by `optionOfZero`, by its DSL identifier
+  (`Option T` erases to `T` — `solType`'s `Option` case): `isSome`/`isNone` look a variable up
+  here to build the zero comparison Solidity needs, since Solidity itself keeps no separate
+  representation for the absence. -/
+  optionTypes : IO.Ref (Array (Name × Sol.SolType))
 
 /-- The Lean name of an error constructor. -/
 def Ctx.err (c : Ctx) (e : Ident) : Ident := mkIdent (c.errors ++ e.getId)
@@ -294,7 +328,7 @@ def unchoice (s : Syntax) : Syntax :=
 def exprArgs (stx : Syntax) : Array (TSyntax `charter_expr) :=
   stx.getSepArgs.map (⟨·⟩)
 
-set_option maxHeartbeats 1000000 in
+set_option maxHeartbeats 4000000 in
 /-- An expression: its Lean term and its `Sol.Expr` term. -/
 partial def transExpr (c : Ctx) (stx : TSyntax `charter_expr) : TermElabM (Term × Term) := do
   if stx.raw.getKind == ``encodeE then
@@ -330,6 +364,46 @@ partial def transExpr (c : Ctx) (stx : TSyntax `charter_expr) : TermElabM (Term 
     let (l, s) ← transExpr c ⟨stx.raw[2]⟩
     return (← `((Charter.UIntN.ofNat ($l).size : Charter.UInt256)),
       ← `(Charter.Sol.Expr.member $s "length"))
+  let nitroExtra : Option (Term × Term) ← do
+    if stx.raw.getKind == ``listLenE then
+      let (l, s) ← transExpr c ⟨stx.raw[2]⟩
+      pure (some (← `((Charter.UIntN.ofNat (List.length $l) : Charter.UInt256)),
+        ← `(Charter.Sol.Expr.member $s "length")))
+    else if stx.raw.getKind == ``loopIndexE then
+      let xId : Ident := ⟨stx.raw[1]⟩
+      let idx := mkIdent (xId.getId.appendAfter "Index")
+      pure (some (idx, ← `(Charter.Sol.Expr.ident $(Syntax.mkStrLit s!"{xId.getId}Index"))))
+    else if stx.raw.getKind == ``pow2E then
+      let (l, s) ← transExpr c ⟨stx.raw[2]⟩
+      pure (some (← `((Charter.UIntN.ofNat (2 ^ $l) : Charter.UInt256)),
+        ← `(Charter.Sol.Expr.shl $s)))
+    else if stx.raw.getKind == ``bitOrE then
+      let (la, sa) ← transExpr c ⟨stx.raw[2]⟩
+      let (lb, sb) ← transExpr c ⟨stx.raw[4]⟩
+      pure (some (← `(Charter.UIntN.lor $la $lb),
+        ← `(Charter.Sol.Expr.binOp Charter.Sol.BinOp.bitOr $sa $sb)))
+    else if stx.raw.getKind == ``isSomeE || stx.raw.getKind == ``isNoneE then
+      let xId : Ident := ⟨stx.raw[2]⟩
+      let l := c.ident xId
+      let s ← `(Charter.Sol.Expr.ident $(strLit xId))
+      let opts ← c.optionTypes.get
+      let some (_, sty) := opts.find? (·.1 == xId.getId)
+        | throwErrorAt stx "contract: isSome/isNone's argument was not bound by `optionOfZero`"
+      let zero ← zeroExprTerm sty
+      if stx.raw.getKind == ``isSomeE then
+        pure (some (← `(Option.isSome $l),
+          ← `(Charter.Sol.Expr.binOp Charter.Sol.BinOp.ne $s $zero)))
+      else
+        pure (some (← `(!Option.isSome $l),
+          ← `(Charter.Sol.Expr.binOp Charter.Sol.BinOp.eq $s $zero)))
+    else if stx.raw.getKind == ``optionGetZeroE then
+      let xId : Ident := ⟨stx.raw[2]⟩
+      pure (some (← `(Option.getD $(c.ident xId) default),
+        ← `(Charter.Sol.Expr.ident $(strLit xId))))
+    else
+      pure none
+  if let some r := nitroExtra then
+    return r
   if stx.raw.getKind == ``arrayE then
     let parts ← (exprArgs stx.raw[2]).mapM (transExpr c)
     return (← `(Charter.Static.mk [$(parts.map (·.1)),*]),
@@ -402,6 +476,8 @@ def elabSolType (c : Ctx) (ty : Term) : TermElabM Sol.SolType := do
 def arith (c : Ctx) (rhs : Syntax) : TermElabM ((Term × Term) × (Term × Term) × Ident) := do
   return (← transExpr c ⟨rhs[1]⟩, ← transExpr c ⟨rhs[2]⟩, ⟨rhs[3]⟩)
 
+
+set_option maxHeartbeats 4000000 in
 /-- The right-hand side of `let x : T ← rhs`: its Lean term and its `Sol.Stmt` terms. -/
 def transRhs (c : Ctx) (x : Ident) (ty : Term) (rhs₀ : Syntax) :
     TermElabM (Term × Array Term) := do
@@ -623,6 +699,42 @@ def transRhs (c : Ctx) (x : Ident) (ty : Term) (rhs₀ : Syntax) :
       sol := sol.push (← `(Charter.Sol.Stmt.assign
         (Charter.Sol.Expr.index $xs (Charter.Sol.Expr.lit $(Syntax.mkNumLit (toString i)))) $s))
     return (← `(pure $lean), sol)
+  else if k == ``isAuthR then
+    let (ld, sd) ← transExpr c ⟨rhs[1]⟩
+    let (lv, sv) ← transExpr c ⟨rhs[2]⟩
+    let (lr, sr) ← transExpr c ⟨rhs[3]⟩
+    let (lsg, ssg) ← transExpr c ⟨rhs[4]⟩
+    let (lc, sc) ← transExpr c ⟨rhs[5]⟩
+    let (lsel, ssel) ← transExpr c ⟨rhs[6]⟩
+    let (lmag, smag) ← transExpr c ⟨rhs[7]⟩
+    let (lsb, ssb) ← transExpr c ⟨rhs[8]⟩
+    let signerTmp := Syntax.mkStrLit s!"{x.getId}Signer"
+    let callOkTmp := Syntax.mkStrLit s!"{x.getId}CallOk"
+    let outTmp := Syntax.mkStrLit s!"{x.getId}Out"
+    let argsSol ← `(Charter.Sol.Expr.encodeWithSelector $ssel [$sd, $ssb])
+    let codeLen ← `(Charter.Sol.Expr.member (Charter.Sol.Expr.member $sc "code") "length")
+    let magicCheck ← `(Charter.Sol.Expr.binOp Charter.Sol.BinOp.and
+          (Charter.Sol.Expr.binOp Charter.Sol.BinOp.and
+            (Charter.Sol.Expr.binOp Charter.Sol.BinOp.gt $codeLen (Charter.Sol.Expr.lit 0))
+            (Charter.Sol.Expr.ident $callOkTmp))
+          (Charter.Sol.Expr.binOp Charter.Sol.BinOp.and
+            (Charter.Sol.Expr.binOp Charter.Sol.BinOp.ge
+              (Charter.Sol.Expr.member (Charter.Sol.Expr.ident $outTmp) "length")
+              (Charter.Sol.Expr.lit 32))
+            (Charter.Sol.Expr.binOp Charter.Sol.BinOp.eq
+              (Charter.Sol.Expr.abiDecode (Charter.Sol.Expr.ident $outTmp) .bytes4) $smag)))
+    return (← `(Charter.Contract.isAuthorizedBy $ld $lv $lr $lsg $lc $lsel $lmag $lsb),
+      #[← `(Charter.Sol.Stmt.decl .address $signerTmp
+              (Charter.Sol.Expr.call "ecrecover" [$sd, $sv, $sr, $ssg])),
+        ← `(Charter.Sol.Stmt.tryStaticCall $callOkTmp $outTmp $sc $argsSol),
+        ← decl (← `(Charter.Sol.Expr.binOp Charter.Sol.BinOp.or
+              (Charter.Sol.Expr.binOp Charter.Sol.BinOp.eq (Charter.Sol.Expr.ident $signerTmp) $sc)
+              $magicCheck))])
+  else if k == ``optZeroR then
+    let (lv, sv) ← transExpr c ⟨rhs[1]⟩
+    let elemSty ← elabSolType c ty
+    c.optionTypes.modify (·.push (x.getId, elemSty))
+    return (← `(Charter.Contract.optionOfZero $lv), #[← decl sv])
   else if k == ``fnR then
     let fn : Ident := ⟨rhs[0]⟩
     let parts ← (exprArgs rhs[2]).mapM (transExpr c)
@@ -632,6 +744,7 @@ def transRhs (c : Ctx) (x : Ident) (ty : Term) (rhs₀ : Syntax) :
   else
     throwErrorAt rhs "contract: not a right-hand side of the contract surface"
 
+set_option maxHeartbeats 4000000 in
 mutual
 
 /-- One statement: its `do` elements and its `Sol.Stmt` terms. -/
@@ -899,7 +1012,7 @@ partial def mutLevel (imms : Array Name) (known : Array (Name × Nat))
         || k == ``callValueR then 2
     else if k == ``readR || k == ``readAtR || k == ``callerR || k == ``selfR || k == ``arrReadR
         || k == ``chainIdR || k == ``timestampR || k == ``gasPriceR || k == ``msgValueR
-        || k == ``hasCodeR || k == ``staticSelTryR then 1
+        || k == ``hasCodeR || k == ``staticSelTryR || k == ``isAuthR then 1
     else if k == ``fnR || k == ``callS then
       ((known.find? (·.1 == s[0].getId)).map (·.2)).getD 2
     else if s.isIdent && imms.contains s.getId then 1
@@ -950,12 +1063,13 @@ def elabContract : CommandElab := fun stx => do
   for (x, ty, n, _) in consts do
     elabCommand (← `(def $(mkIdent (ns ++ x.getId)) : $ty := $n))
   let structs ← IO.mkRef ({} : StructTable)
+  let optionTypes ← IO.mkRef (#[] : Array (Name × Sol.SolType))
   let libNames : Array Name := decls.filterMap fun d =>
     if d.getKind == ``libD then some d[2].getId else none
   let libViews : Array (String × Bool) := decls.filterMap fun d =>
     if d.getKind == ``libD then some (s!"{d[2].getId}.{d[3].getId}", !d[1].isNone) else none
   let ctx : Ctx := { cname := ns, storage, errors, immutables := imms.map (·.1.getId), structs,
-                     libraries := libNames, constants := consts.map (·.1.getId) }
+                     libraries := libNames, constants := consts.map (·.1.getId), optionTypes }
   let mut solFns : Array Term := #[]
   let mut known : Array (Name × Nat) := #[]
   let mut solEvents : Array Term := #[]
