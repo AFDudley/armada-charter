@@ -84,6 +84,8 @@ inductive Expr where
   | encodeWithSelector (sel : Expr) (args : List Expr)
   /-- `(uint256(1) << e)`: the bit `e` alone, set (used to build a bitmask). -/
   | shl (e : Expr)
+  /-- A string literal, Solidity-quoted on print (`Command.lean`'s `strE`). -/
+  | strLit (s : String)
   deriving Repr, Inhabited
 
 /-- A statement. -/
@@ -121,6 +123,8 @@ inductive Stmt where
   | exprStmt (e : Expr)
   /-- `return e;`. -/
   | ret (e : Expr)
+  /-- `return (e₁, e₂, …);`: a function with more than one declared result. -/
+  | retMulti (es : List Expr)
   deriving Repr, Inhabited
 
 /-- A named, typed parameter or field. -/
@@ -179,7 +183,7 @@ structure Function where
   name : String
   vis : Visibility
   params : List Param
-  result : Option SolType := none
+  results : List SolType := []
   /-- `pure`, `view`, or empty for a function that changes state. -/
   mutability : String := ""
   /-- Whether an `external` function accepts Ether (Solidity `payable`). -/
@@ -272,6 +276,13 @@ def hexPad (n digits : Nat) : String :=
   let s := String.ofList (Nat.toDigits 16 n)
   String.ofList (List.replicate (digits - s.length) '0') ++ s
 
+/-- A Solidity double-quoted string literal of `s` (only `"` and `\` need escaping: every
+character Charter ever constructs one from is itself an ASCII literal written in Lean source,
+never untrusted/arbitrary bytes). -/
+def quoteSolString (s : String) : String :=
+  "\"" ++ String.join (s.toList.map fun c =>
+    if c = '"' then "\\\"" else if c = '\\' then "\\\\" else String.singleton c) ++ "\""
+
 partial def Expr.print : Expr → String
   | .lit n => toString n
   | .litBool b => if b then "true" else "false"
@@ -299,6 +310,7 @@ partial def Expr.print : Expr → String
   | .encodeWithSelector sel args =>
     s!"abi.encodeWithSelector({", ".intercalate (sel.print :: args.map Expr.print)})"
   | .shl e => s!"(uint256(1) << {e.print})"
+  | .strLit s => quoteSolString s
 
 partial def Stmt.print (enumNames : List String) (ind : String) : Stmt → String
   | .decl t n v => s!"{ind}{t.printLocal enumNames} {n} = {v.print};\n"
@@ -332,6 +344,7 @@ partial def Stmt.print (enumNames : List String) (ind : String) : Stmt → Strin
     s!"{ind}(bool {ok}, bytes memory {out}) = {tgt.print}.staticcall({d.print});\n"
   | .exprStmt e => s!"{ind}{e.print};\n"
   | .ret e => s!"{ind}return {e.print};\n"
+  | .retMulti es => s!"{ind}return ({", ".intercalate (es.map Expr.print)});\n"
 
 def Param.print (enumNames : List String) (p : Param) : String :=
   s!"{p.ty.printLocal enumNames} {p.name}"
@@ -339,9 +352,10 @@ def Param.print (enumNames : List String) (p : Param) : String :=
 def Function.print (enumNames : List String) (f : Function) : String :=
   let vis := if f.vis == .external then "external" else "internal"
   let payableStr := if f.payable then " payable" else ""
-  let ret := match f.result with
-    | some t => s!" returns ({t.printLocal enumNames})"
-    | none => ""
+  let ret := match f.results with
+    | [] => ""
+    | [t] => s!" returns ({t.printLocal enumNames})"
+    | ts => s!" returns ({", ".intercalate (ts.map (SolType.printLocal enumNames))})"
   let modifier := if f.mutability.isEmpty then "" else " " ++ f.mutability
   s!"    function {f.name}({", ".intercalate (f.params.map (Param.print enumNames))}) {vis}{payableStr}{modifier}{ret} \{\n"
     ++ String.join (f.body.map (Stmt.print enumNames "        ")) ++ "    }\n"

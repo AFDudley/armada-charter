@@ -765,6 +765,16 @@ theorem addChecked_ok (a b : UInt256) (e : ε) (h : a.val.val + b.val.val < 2 ^ 
     (addChecked a b e : Contract σ ε UInt256) env s = .ok ⟨⟨_, h⟩⟩ s [] := by
   simp [addChecked, h]
 
+
+theorem subChecked_ok (a b : UInt256) (e : ε) (h : b.val.val ≤ a.val.val) (env : Env) (s : σ) :
+    (subChecked a b e : Contract σ ε UInt256) env s =
+      .ok ⟨⟨a.val.val - b.val.val, by omega⟩⟩ s [] := by simp [subChecked, h]
+
+theorem subChecked_revert (a b : UInt256) (e : ε) (h : a.val.val < b.val.val) (env : Env) (s : σ) :
+    (subChecked a b e : Contract σ ε UInt256) env s = .revert e := by
+  simp only [subChecked]
+  rw [ite_eq_right (by omega)]
+
 theorem setField_getField (get : σ → α) (set : α → σ → σ) (hget : ∀ a s, get (set a s) = a)
     (a : α) (env : Env) (s : σ) :
     ((setField set a >>= fun _ => getField get) : Contract σ ε α) env s = .ok a (set a s) [] := by

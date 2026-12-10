@@ -62,6 +62,7 @@ syntax:max (name := bitOrE) &"bitOr" "(" charter_expr "," charter_expr ")" : cha
 syntax:max (name := isSomeE) &"isSome" "(" ident ")" : charter_expr
 syntax:max (name := isNoneE) &"isNone" "(" ident ")" : charter_expr
 syntax:max (name := optionGetZeroE) &"optionGetZero" "(" ident ")" : charter_expr
+syntax:max (name := strE) str : charter_expr
 
 declare_syntax_cat charter_key
 syntax "[" charter_expr "]" : charter_key
@@ -131,6 +132,7 @@ syntax (name := foldRangeS) &"foldRange" ident " : " term:max " := " charter_exp
 syntax (name := yieldS) &"yield" charter_expr:max : charter_stmt
 syntax "if " charter_expr " {" charter_stmt* "}" : charter_stmt
 syntax "return " charter_expr:max : charter_stmt
+syntax (name := retPairS) "return " "(" charter_expr:max "," charter_expr:max ")" : charter_stmt
 syntax (name := callS) ident "(" charter_expr,* ")" : charter_stmt
 syntax (name := letPairS) "let " "(" ident " : " term:max "," ident " : " term:max ")" " ← "
   charter_rhs : charter_stmt
@@ -144,12 +146,16 @@ declare_syntax_cat charter_event_binder
 syntax "(" ident " : " term ")" : charter_event_binder
 syntax (name := indexedBinder) "(" &"indexed" ident " : " term ")" : charter_event_binder
 
+declare_syntax_cat charter_result (behavior := both)
+syntax (name := resultSingle) term:max : charter_result
+syntax (name := resultPair) "(" term:max "," term:max ")" : charter_result
+
 declare_syntax_cat charter_decl (behavior := both)
 syntax (name := immD) &"immutable" ident " : " term:max : charter_decl
 syntax (name := constD) (&"public")? &"constant" ident " : " term:max " := " num : charter_decl
 syntax (name := eventD) &"event" ident charter_event_binder* : charter_decl
 syntax (name := fnD) (&"internal")? (&"payable")? &"function" ident charter_binder*
-  (" : " term:max)? " {" charter_stmt* "}" : charter_decl
+  (" : " charter_result)? " {" charter_stmt* "}" : charter_decl
 syntax (name := libD) &"library" (&"view")? ident ident charter_binder+ " : " term:max : charter_decl
 syntax (name := ctorD) &"constructor" charter_binder* " {" charter_stmt* "}" : charter_decl
 syntax (name := receiveD) &"receive" : charter_decl
@@ -436,6 +442,9 @@ partial def transExpr (c : Ctx) (stx : TSyntax `charter_expr) : TermElabM (Term 
     return (c.ident x, ← `(Charter.Sol.Expr.ident $(strLit x)))
   | `(charter_expr| $n:num) =>
     return (n, ← `(Charter.Sol.Expr.lit $n))
+  | `(charter_expr| $s:str) =>
+    let v := s.raw.isStrLit?.getD ""
+    return ((Syntax.mkStrLit v : Term), ← `(Charter.Sol.Expr.strLit $(Syntax.mkStrLit v)))
   | `(charter_expr| ($e)) => transExpr c e
   | `(charter_expr| !$e) => do
     let (l, s) ← transExpr c e
@@ -954,6 +963,11 @@ partial def transStmt (c : Ctx) (stx : TSyntax `charter_stmt) :
         (some (outId, outTy), ← `(pure $tmp.2))],
       #[← `(Charter.Sol.Stmt.tryStaticCall $(strLit okId) $(strLit outId) $st
           (Charter.Sol.Expr.encodeWithSelector $ssel $(← quoteList (parts.map (·.2)))))])
+  else if k == ``retPairS then
+    let (l1, s1) ← transExpr c ⟨s[2]⟩
+    let (l2, s2) ← transExpr c ⟨s[4]⟩
+    return (#[(none, ← `(pure ($l1, $l2)))],
+      #[← `(Charter.Sol.Stmt.retMulti [$s1, $s2])])
   else if k == ``ifElseS then
     let (lc, sc) ← transExpr c ⟨s[1]⟩
     let (leanT, solT) ← transBlock c (s[3].getArgs.map (⟨·⟩))
@@ -1124,11 +1138,23 @@ def elabContract : CommandElab := fun stx => do
         throwErrorAt d "contract: a function is at most one of `internal` and `payable`"
       let fn : Ident := ⟨d[3]⟩
       let bs := binders d[4].getArgs
-      let ret : Option Term := if d[5].isNone then none else some ⟨d[5][1]⟩
+      let retNode : Option Syntax := if d[5].isNone then none else some (
+        let n := d[5][1]
+        if n.getKind == choiceKind then
+          (n.getArgs.find? (·.getKind == ``resultPair)).getD n[0]
+        else n)
+      let retTerms : Array Term ← match retNode with
+        | none => pure #[]
+        | some rn =>
+          if rn.getKind == ``resultSingle then pure #[(⟨rn[0]⟩ : Term)]
+          else if rn.getKind == ``resultPair then pure #[(⟨rn[1]⟩ : Term), (⟨rn[3]⟩ : Term)]
+          else throwErrorAt rn "contract: unknown function result form"
       let body : Array (TSyntax `charter_stmt) := d[7].getArgs.map (⟨·⟩)
-      let retTy ← match ret with
-        | some r => pure r
-        | none => `(Unit)
+      let retTy ← match retTerms with
+        | #[] => `(Unit)
+        | #[r] => pure r
+        | #[r1, r2] => `($r1 × $r2)
+        | _ => throwErrorAt stx "contract: a function result is one type or a pair"
       let (leanBody, solBody) ← liftTermElabM <| transBlock ctx body
       let bodyTerm ← liftTermElabM <| foldSteps leanBody
       let leanBinders ← bs.mapM fun (x, ty) => `(Lean.Parser.Term.bracketedBinderF| ($x : $ty))
@@ -1137,9 +1163,8 @@ def elabContract : CommandElab := fun stx => do
           Charter.Contract $(mkIdent storage) $(mkIdent errors) $retTy := $bodyTerm))
       let solFn ← liftTermElabM do
         let params ← bs.mapM fun (x, ty) => do quoteParam x.getId.toString (← elabSolType ctx ty)
-        let retSol ← match ret with
-          | some r => do `(some $(← quoteType (← elabSolType ctx r)))
-          | none => `(none)
+        let retSolTerms ← retTerms.mapM fun r => do quoteType (← elabSolType ctx r)
+        let retSol ← quoteList retSolTerms
         let vis ← if internal then `(Charter.Sol.Visibility.internal)
           else `(Charter.Sol.Visibility.external)
         let bodyList ← quoteList solBody
@@ -1150,7 +1175,7 @@ def elabContract : CommandElab := fun stx => do
           (if payable then "" else if level == 0 then "pure" else if level == 1 then "view" else "")
         let payableTerm : Term ← if payable then `(true) else `(false)
         `(({ name := $(strLit fn), vis := $vis, params := $paramList, body := $bodyList,
-             result := $retSol, mutability := $mutLit, payable := $payableTerm } :
+             results := $retSol, mutability := $mutLit, payable := $payableTerm } :
             Charter.Sol.Function))
       solFns := solFns.push solFn
       known := known.push (fn.getId,

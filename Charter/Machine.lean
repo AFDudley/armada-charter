@@ -75,6 +75,7 @@ open Lean Elab Command Term Meta Charter.Command
 /-! ## Syntax -/
 
 declare_syntax_cat charter_machine_decl (behavior := both)
+syntax (name := machineCtxD) &"ctx" term:max : charter_machine_decl
 syntax (name := machineStateD) &"state" term:max : charter_machine_decl
 syntax (name := machineInvariantD) &"invariant" " := " term:max : charter_machine_decl
 syntax (name := machineInitD) &"init" " := " term:max &"establishes" term:max :
@@ -98,6 +99,27 @@ structure CallInfo where
   preserves : Term
   canHappen : Term
 
+/-- Whether a `machine` binds an external CONTEXT type (`ctx CtxTy`): when it does, every
+`pre`/`effect` the author supplies takes the context as its own LEADING parameter (`CtxTy → S →
+args → Prop` / `(ctxv : CtxTy) → (s : S) → args → pre ctxv s args → S`), and the generated
+dispatch (`apply`, the equation lemmas, `machine`'s own `step`, `preserves`/`canHappen`) all
+thread one existentially- or universally-bound `ctxv` through accordingly -- the one departure a
+call whose outcome genuinely depends on something outside `(s, args)` needs (armada-sol
+`HubCustodianContract.lean`'s `execute`/`rotateGroupKey`/`isValidSignature`: FROST verification
+and `onlySelf` both read `Charter.Env`, which a PE3 call with no context parameter cannot see).
+When `ctx` is omitted, `ctxTxt := "PUnit"` and every splice below (`ctxParam`/`ctxArg`/
+`ctxExists`) is the empty string, so the generated text is BYTE-IDENTICAL to a `machine` with no
+`ctx` ever written at all (`CharterTest/MachineTest.lean`'s `Vault`/`Bad`, built before `ctx`
+existed, keep compiling unchanged). -/
+structure CtxInfo where
+  ty : String
+  /-- `(ctxv : Ty) ` for a binder position, or `""` when there is no context. -/
+  param : String
+  /-- `ctxv ` for an argument position, or `""` when there is no context. -/
+  arg : String
+  /-- `(ctxv : Ty) ` for an `∃`/binder-list position, or `""` when there is no context. -/
+  existsBinder : String
+
 /-- The source text of a term, as `Charter.Command.elabCommandText`'s callers already do (so a
 generated declaration's type is exactly what the author wrote), with every run of whitespace
 (including the original source's own line breaks and indentation) collapsed to one space: a
@@ -106,6 +128,13 @@ carried-over newline from the author's own formatting would silently break parsi
 def termText (t : Term) : String :=
   let raw := t.raw.reprint.getD (toString t.raw)
   String.intercalate " " ((raw.splitToList Char.isWhitespace).filter (· ≠ ""))
+
+def CtxInfo.of (ctxTerm : Option Term) : CtxInfo :=
+  match ctxTerm with
+  | some t =>
+    let ty := termText t
+    { ty, param := s!"(ctxv : {ty}) ", arg := "ctxv ", existsBinder := s!"(ctxv : {ty}) " }
+  | none => { ty := "PUnit", param := "", arg := "", existsBinder := "" }
 
 /-- `(a : T) (b : U) ...`, the Lean binder text of a call's own fields. -/
 def binderListText (bs : Array (Ident × Term)) : String :=
@@ -120,6 +149,7 @@ def elabMachine : CommandElab := fun stx => do
   let nameId : Ident := ⟨stx[1]⟩
   let ns := nameId.getId
   let decls := stx[2].getArgs
+  let mut ctxTerm : Option Term := none
   let mut stateTerm : Option Term := none
   let mut invariantTerm : Option Term := none
   let mut initTerm : Option Term := none
@@ -127,7 +157,13 @@ def elabMachine : CommandElab := fun stx => do
   let mut calls : Array CallInfo := #[]
   let mut sawInvariant := false
   for d in decls do
-    if d.getKind == ``machineStateD then
+    if d.getKind == ``machineCtxD then
+      if stateTerm.isSome then
+        throwErrorAt d "machine {ns}: `ctx` is declared after `state`; `ctx` must come first"
+      if ctxTerm.isSome then
+        throwErrorAt d "machine {ns}: `ctx` is declared more than once"
+      ctxTerm := some ⟨d[1]⟩
+    else if d.getKind == ``machineStateD then
       if stateTerm.isSome then
         throwErrorAt d "machine {ns}: `state` is declared more than once"
       stateTerm := some ⟨d[1]⟩
@@ -166,6 +202,12 @@ def elabMachine : CommandElab := fun stx => do
   let some establishes := establishesTerm | throwErrorAt stx "machine {ns}: missing `init`"
   if calls.isEmpty then throwErrorAt stx "machine {ns}: no `call` is declared"
   let sTy := termText S
+  -- `ctxInfo`'s three splices (`cp`/`ca`/`ce`) are all `""` without `ctx`, so every template
+  -- below is byte-identical to the pre-`ctx` generator (`CtxInfo.of`'s own module comment).
+  let ctxInfo := CtxInfo.of ctxTerm
+  let cp := ctxInfo.param
+  let ca := ctxInfo.arg
+  let ce := ctxInfo.existsBinder
   -- The invariant, the initial state and its obligation.
   elabCommandText s!"def {ns}.Invariant : {sTy} → Prop := {termText inv}"
   elabCommandText s!"def {ns}.init : {sTy} := {termText initVal}"
@@ -175,59 +217,66 @@ def elabMachine : CommandElab := fun stx => do
   let ctorsText := String.join (calls.toList.map fun c =>
     s!"  | {c.name.getId}{binderListText c.binders}\n")
   elabCommandText s!"inductive {ns}.Call where\n{ctorsText}"
-  -- `Name.apply`: the exhaustive dependent-`if` dispatch (PE3). `open Classical` covers a `pre`
-  -- with no computable `Decidable` instance, as a generic command must (an instance supplies its
-  -- own instance when it has one, which typeclass search prefers over the low-priority classical
-  -- fallback).
+  -- `Name.apply`: the exhaustive dependent-`if` dispatch (PE3), over `ctxv` too when `ctx` is
+  -- declared. `open Classical` covers a `pre` with no computable `Decidable` instance, as a
+  -- generic command must (an instance supplies its own instance when it has one, which
+  -- typeclass search prefers over the low-priority classical fallback).
   let applyArmsText := String.join (calls.toList.map fun c =>
     let args := argNamesText c.binders
     s!"  | .{c.name.getId}{args} => \
-      if h : ({termText c.pre}) s{args} then some (({termText c.effect}) s{args} h) else none\n")
-  elabCommandText s!"open Classical in\nnoncomputable def {ns}.apply (s : {sTy}) : \
+      if h : ({termText c.pre}) {ca}s{args} then some (({termText c.effect}) {ca}s{args} h) \
+      else none\n")
+  elabCommandText s!"open Classical in\nnoncomputable def {ns}.apply {cp}(s : {sTy}) : \
     {ns}.Call → Option {sTy}\n{applyArmsText}"
   -- One equation lemma per call, by `rfl`: `Name.apply` is already in the dependent-`if` form.
   for c in calls do
     let args := argNamesText c.binders
     elabCommandText s!"open Classical in\ntheorem {ns}.apply_{c.name.getId}_equation \
-      (s : {sTy}){binderListText c.binders} : \
-      {ns}.apply s (.{c.name.getId}{args}) = \
-      if h : ({termText c.pre}) s{args} then some (({termText c.effect}) s{args} h) else none := \
+      {cp}(s : {sTy}){binderListText c.binders} : \
+      {ns}.apply {ca}s (.{c.name.getId}{args}) = \
+      if h : ({termText c.pre}) {ca}s{args} then some (({termText c.effect}) {ca}s{args} h) \
+      else none := \
       rfl"
-  -- `Name.machine : Charter.Machine S` and `Name.Reachable`.
+  -- `Name.machine : Charter.Machine S` and `Name.Reachable`. A step existentially quantifies
+  -- `ctxv` too (when declared): "some call, under some context, took this step" -- `machine`'s
+  -- own `S`/`step` never need to know WHICH context, only that one existed.
   elabCommandText s!"def {ns}.machine : Charter.Machine {sTy} := \
-    \{ init := fun s => s = {ns}.init, step := fun s s' => ∃ c, {ns}.apply s c = some s' }"
+    \{ init := fun s => s = {ns}.init, \
+    step := fun s s' => ∃ {ce}(c : {ns}.Call), {ns}.apply {ca}s c = some s' }"
   elabCommandText s!"def {ns}.Reachable (s : {sTy}) : Prop := {ns}.machine.Reachable s"
   -- One invariant-preservation obligation and one can-happen obligation per call, discharged by
   -- the author's own `preserves`/`canHappen` term inline (zero silent vacuities: a `machine`
-  -- cannot elaborate without them).
+  -- cannot elaborate without them). `preserves` is universal in `ctxv` (every context preserves
+  -- the invariant); `canHappen` is existential in it (some context witnesses non-vacuity).
   for c in calls do
     let args := argNamesText c.binders
-    elabCommandText s!"theorem {ns}.{c.name.getId}_preserves (s : {sTy}) \
+    elabCommandText s!"theorem {ns}.{c.name.getId}_preserves {cp}(s : {sTy}) \
       (hs : {ns}.Invariant s){binderListText c.binders} \
-      (h : ({termText c.pre}) s{args}) : \
-      {ns}.Invariant (({termText c.effect}) s{args} h) := {termText c.preserves}"
+      (h : ({termText c.pre}) {ca}s{args}) : \
+      {ns}.Invariant (({termText c.effect}) {ca}s{args} h) := {termText c.preserves}"
     elabCommandText s!"theorem {ns}.{c.name.getId}_can_happen : \
-      ∃ (s : {sTy}){binderListText c.binders}, \
-      {ns}.Reachable s ∧ ({termText c.pre}) s{args} := {termText c.canHappen}"
+      ∃ {ce}(s : {sTy}){binderListText c.binders}, \
+      {ns}.Reachable s ∧ ({termText c.pre}) {ca}s{args} := {termText c.canHappen}"
   -- The composite corollary: the invariant holds at every reachable state, by
   -- `Charter.Machine.invariant` over the per-call preservation obligations just discharged.
   let stepCaseText (c : CallInfo) : String :=
     let args := argNamesText c.binders
     "    | " ++ c.name.getId.toString ++ args ++ " =>\n" ++
-    "      by_cases hpre : (" ++ termText c.pre ++ ") sA" ++ args ++ "\n" ++
+    "      by_cases hpre : (" ++ termText c.pre ++ ") " ++ ca ++ "sA" ++ args ++ "\n" ++
     "      · rw [" ++ ns.toString ++ ".apply_" ++ c.name.getId.toString ++
       "_equation, dite_eq_left hpre] at hc\n" ++
     "        exact (Option.some.inj hc) ▸ " ++ ns.toString ++ "." ++ c.name.getId.toString ++
-      "_preserves sA hInv" ++ args ++ " hpre\n" ++
+      "_preserves " ++ ca ++ "sA hInv" ++ args ++ " hpre\n" ++
     "      · rw [" ++ ns.toString ++ ".apply_" ++ c.name.getId.toString ++
       "_equation, dite_eq_right hpre] at hc\n" ++
     "        simp at hc\n"
   let stepCasesText := String.join (calls.toList.map stepCaseText)
+  let ctxDestr := if ctxTerm.isSome then "ctxv, " else ""
   elabCommandText <|
     "theorem " ++ ns.toString ++ ".step_preserves (sA sB : " ++ sTy ++ ") (hInv : " ++
     ns.toString ++ ".Invariant sA) (hstep : " ++ ns.toString ++ ".machine.step sA sB) : " ++
     ns.toString ++ ".Invariant sB := by\n" ++
-    "  obtain ⟨c, hc⟩ := hstep\n" ++
+    "  obtain ⟨" ++ ctxDestr ++ "c, hc⟩ := hstep\n" ++
     "  cases c with\n" ++ stepCasesText
   elabCommandText <|
     "theorem " ++ ns.toString ++ ".invariant_reachable (s : " ++ sTy ++ ") (h : " ++

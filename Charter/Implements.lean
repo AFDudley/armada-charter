@@ -118,6 +118,17 @@ def elabImplements : CommandElab := fun stx => do
     let .forallE _ stateTy _ _ := invInfo.type | throwError "implements {C} {M}: {M}.Invariant is \
       not a function type{indentExpr invInfo.type}"
     let stateTxt ← exprText stateTy
+    -- Whether the machine threads an `Env` context through its own `apply` (`Charter/Machine.lean`'s
+    -- `ctx` clause): read off `M.apply`'s own first explicit parameter type, by reflection (never
+    -- hand-declared), so a `ctx Charter.Env` machine's calls are dispatched through the SAME `env`
+    -- the real call ran under -- the one way a call whose outcome genuinely depends on `Charter.Env`
+    -- (FROST verification, `onlySelf`) can be refined at all (armada-sol
+    -- `HubCustodianContract.lean`'s `execute`/`rotateGroupKey`/`isValidSignature`). A machine with
+    -- no `ctx` (`M.apply`'s first parameter is `S`, not `Env`) dispatches exactly as before.
+    let applyInfo ← getConstInfo (M ++ `apply)
+    let hasCtx ← forallBoundedTelescope applyInfo.type (some 1) fun args _ => do
+      let ty ← inferType args[0]!
+      isDefEq ty (mkConst ``Charter.Env)
     let gTxt := Charter.MachineCommand.termText gTerm
     let cTxt := C.toString
     let mTxt := M.toString
@@ -126,14 +137,15 @@ def elabImplements : CommandElab := fun stx => do
       let callArgs := (List.range n).map fun i => s!"p{i}"
       let callText := cTxt ++ "." ++ fname ++ " imm" ++ ps ++ " env s"
       let mcallText := mTxt ++ ".Call." ++ fname ++ " " ++ String.intercalate " " callArgs
+      let applyText := if hasCtx then mTxt ++ ".apply env ms" else mTxt ++ ".apply ms"
       "  " ++ fname ++ " : ∀ (imm : " ++ cTxt ++ ".Immutables) (env : Charter.Env) " ++
         "(s : " ++ sigmaTxt ++ ") (ms : " ++ stateTxt ++ ") (hg : (" ++ gTxt ++
         ") s ms)" ++ ps ++ ",\n" ++
       "    (∀ a s' logs, " ++ callText ++ " = Charter.Result.ok a s' logs →\n" ++
-      "      ∃ ms', " ++ mTxt ++ ".apply ms (" ++ mcallText ++ ") = some ms' ∧ (" ++ gTxt ++
+      "      ∃ ms', " ++ applyText ++ " (" ++ mcallText ++ ") = some ms' ∧ (" ++ gTxt ++
         ") s' ms') ∧\n" ++
       "    (∀ e, " ++ callText ++ " = Charter.Result.revert e →\n" ++
-      "      " ++ mTxt ++ ".apply ms (" ++ mcallText ++ ") = none)\n"
+      "      " ++ applyText ++ " (" ++ mcallText ++ ") = none)\n"
     let fieldsText := String.join (arities.toList.map fun (fname, n) => fieldText fname n)
     pure (s!"structure {cId.getId.toString}_{mId.getId.toString}_Refinement where\n{fieldsText}")
   Charter.Command.elabCommandText structText
