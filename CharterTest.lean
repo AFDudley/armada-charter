@@ -12,3 +12,5 @@ import CharterTest.HubCustodian
 import CharterTest.NitroAuth
 import CharterTest.MachineTest
 import CharterTest.ImplementsTest
+import CharterTest.ListTouch
+import CharterTest.NitroParity
