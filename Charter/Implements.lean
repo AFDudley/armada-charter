@@ -118,17 +118,31 @@ def elabImplements : CommandElab := fun stx => do
     let .forallE _ stateTy _ _ := invInfo.type | throwError "implements {C} {M}: {M}.Invariant is \
       not a function type{indentExpr invInfo.type}"
     let stateTxt ← exprText stateTy
-    -- Whether the machine threads an `Env` context through its own `apply` (`Charter/Machine.lean`'s
+    -- Whether the machine threads a context through its own `apply` (`Charter/Machine.lean`'s
     -- `ctx` clause): read off `M.apply`'s own first explicit parameter type, by reflection (never
-    -- hand-declared), so a `ctx Charter.Env` machine's calls are dispatched through the SAME `env`
-    -- the real call ran under -- the one way a call whose outcome genuinely depends on `Charter.Env`
-    -- (FROST verification, `onlySelf`) can be refined at all (armada-sol
-    -- `HubCustodianContract.lean`'s `execute`/`rotateGroupKey`/`isValidSignature`). A machine with
-    -- no `ctx` (`M.apply`'s first parameter is `S`, not `Env`) dispatches exactly as before.
+    -- hand-declared). Three shapes, all general (no particular contract's name is ever baked in
+    -- here -- `C.Immutables` is `implements`'s own `C` parameter, the same identifier `fieldText`
+    -- below already reads `imm`'s own type off of):
+    --   * no `ctx` at all (`M.apply`'s first parameter is `S`, not `Env`/`Env × Immutables`) --
+    --     dispatches exactly as before, with no context argument;
+    --   * `ctx Charter.Env` -- dispatched through the SAME `env` the real call ran under, the one
+    --     way a call whose outcome genuinely depends on `Charter.Env` (signature verification,
+    --     caller-gated access) can be refined at all;
+    --   * `ctx (Charter.Env × C.Immutables)` -- dispatched through the SAME `(env, imm)` pair the
+    --     real call ran under, the one way a call whose own precondition needs the real
+    --     deployment's own immutable (such as an external call target address no `Env`-only
+    --     `pre`/`effect` could pin to one concrete address, rather than existentially quantifying
+    --     over every possible target) can be refined in BOTH directions at all: the reverse
+    --     (revert) direction of a `pre` that existentially quantifies the real call's own target
+    --     address is false in general, since the existential witness need not be the one address
+    --     the real, fixed-`imm` call actually used.
     let applyInfo ← getConstInfo (M ++ `apply)
-    let hasCtx ← forallBoundedTelescope applyInfo.type (some 1) fun args _ => do
+    let envImmTy ← mkAppM ``Prod #[mkConst ``Charter.Env, mkConst (C ++ `Immutables)]
+    let (hasCtx, hasImm) ← forallBoundedTelescope applyInfo.type (some 1) fun args _ => do
       let ty ← inferType args[0]!
-      isDefEq ty (mkConst ``Charter.Env)
+      let isEnvImm ← isDefEq ty envImmTy
+      let isEnv ← isDefEq ty (mkConst ``Charter.Env)
+      pure (isEnv || isEnvImm, isEnvImm)
     let gTxt := Charter.MachineCommand.termText gTerm
     let cTxt := C.toString
     let mTxt := M.toString
@@ -137,7 +151,8 @@ def elabImplements : CommandElab := fun stx => do
       let callArgs := (List.range n).map fun i => s!"p{i}"
       let callText := cTxt ++ "." ++ fname ++ " imm" ++ ps ++ " env s"
       let mcallText := mTxt ++ ".Call." ++ fname ++ " " ++ String.intercalate " " callArgs
-      let applyText := if hasCtx then mTxt ++ ".apply env ms" else mTxt ++ ".apply ms"
+      let applyText := if hasImm then mTxt ++ ".apply (env, imm) ms"
+        else if hasCtx then mTxt ++ ".apply env ms" else mTxt ++ ".apply ms"
       "  " ++ fname ++ " : ∀ (imm : " ++ cTxt ++ ".Immutables) (env : Charter.Env) " ++
         "(s : " ++ sigmaTxt ++ ") (ms : " ++ stateTxt ++ ") (hg : (" ++ gTxt ++
         ") s ms)" ++ ps ++ ",\n" ++

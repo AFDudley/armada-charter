@@ -16,3 +16,4 @@ import CharterTest.ListTouch
 import CharterTest.NitroParity
 import CharterTest.MachineCtxTest
 import CharterTest.ResultPairTest
+import CharterTest.MachineEnvImmTest
