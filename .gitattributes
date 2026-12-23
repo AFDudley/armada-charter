@@ -1,1 +1,3 @@
 .pebbles/events.jsonl merge=pebbles-union
+.exophial/ipld_store/* binary
+.exophial/ipld_store/** -text -diff -eol

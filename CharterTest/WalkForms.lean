@@ -57,18 +57,18 @@ def env₀ : Env :=
              library := fun _ _ => none, keccak := fun _ => default } }
 
 /-- Whether a result is a success with exactly this return value. -/
-def isOkValue [DecidableEq α] (r : Result σ ε α) (v : α) : Bool :=
+def isOkValue {σ ε α : Type} [DecidableEq α] (r : Result σ ε α) (v : α) : Bool :=
   match r with
   | .ok a _ _ => decide (a = v)
   | .revert _ => false
 
 /-- Whether a result is a revert with exactly this error. -/
-def isRevertValue [DecidableEq ε] (r : Result σ ε α) (e : ε) : Bool :=
+def isRevertValue {σ ε α : Type} [DecidableEq ε] (r : Result σ ε α) (e : ε) : Bool :=
   match r with
   | .ok .. => false
   | .revert e' => decide (e' = e)
 
-theorem exists_ok_of_isOkValue [DecidableEq α] {r : Result σ ε α} {v : α}
+theorem exists_ok_of_isOkValue {σ ε α : Type} [DecidableEq α] {r : Result σ ε α} {v : α}
     (h : isOkValue r v = true) : ∃ s logs, r = .ok v s logs := by
   cases r with
   | ok a s logs =>
@@ -77,7 +77,7 @@ theorem exists_ok_of_isOkValue [DecidableEq α] {r : Result σ ε α} {v : α}
     exact ⟨s, logs, rfl⟩
   | revert e => simp [isOkValue] at h
 
-theorem revert_of_isRevertValue [DecidableEq ε] {r : Result σ ε α} {e : ε}
+theorem revert_of_isRevertValue {σ ε α : Type} [DecidableEq ε] {r : Result σ ε α} {e : ε}
     (h : isRevertValue r e = true) : r = .revert e := by
   cases r with
   | ok a s logs => simp [isRevertValue] at h

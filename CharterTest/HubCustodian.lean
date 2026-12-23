@@ -171,12 +171,12 @@ theorem isValidSignature_wrong_length :
 helper): the DSL's `isValidSignature` decodes `signature` via `ByteArray.extract`, which does not
 reduce under plain `rfl`/`decide`'s kernel `whnf` (it needs `decide +kernel`, the kernel's
 compiled `Nat`/`Array` evaluation). -/
-def isOkValue [DecidableEq α] (r : Result σ ε α) (v : α) : Bool :=
+def isOkValue {σ ε α : Type} [DecidableEq α] (r : Result σ ε α) (v : α) : Bool :=
   match r with
   | .ok a _ _ => decide (a = v)
   | .revert _ => false
 
-theorem exists_ok_of_isOkValue [DecidableEq α] {r : Result σ ε α} {v : α}
+theorem exists_ok_of_isOkValue {σ ε α : Type} [DecidableEq α] {r : Result σ ε α} {v : α}
     (h : isOkValue r v = true) : ∃ s logs, r = .ok v s logs := by
   cases r with
   | ok a s logs =>

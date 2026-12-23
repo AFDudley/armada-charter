@@ -10,6 +10,8 @@ import Charter.Basic
 
 namespace Charter
 
+variable {n m : Nat} {α β γ κ ν σ ε : Type}
+
 /-! ## Value types -/
 
 /-- A 160-bit account address. -/

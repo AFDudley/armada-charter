@@ -1,0 +1,21 @@
+name = "charter"
+version = "0.1.0"
+defaultTargets = ["Charter", "CharterTest"]
+enableArtifactCache = true
+restoreAllArtifacts = true
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+warningAsError = true
+
+[[lean_lib]]
+name = "Charter"
+
+[[lean_lib]]
+name = "CharterTest"
+
+[[lean_exe]]
+name = "decls"
+root = "Tools.Decls"
+supportInterpreter = true
