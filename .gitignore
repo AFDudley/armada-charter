@@ -1,2 +1,15 @@
 .lake/
 .scratch/
+.worktrees/
+
+# exophial runtime state (keep committed ontology/bus/config/gate)
+.exophial/*
+!.exophial/bus
+!.exophial/config.yaml
+!.exophial/gate/
+!.exophial/gate/**
+!.exophial/ipld_store/
+!.exophial/ipld_store/**
+!.exophial/ontology.cid
+.pebbles/reducer_ledger.jsonl
+.pebbles/reducer_ledger.jsonl.lock
