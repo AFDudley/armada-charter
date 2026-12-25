@@ -43,6 +43,50 @@ structure Bytes4 where
   val : Fin (2 ^ 32)
   deriving DecidableEq, Repr
 
+/-- A Solidity dynamic `bytes` value as a domain type: the raw `ByteArray` it carries, under a
+name of its own, so a storage field, a parameter or a mapping value can say "Solidity `bytes`"
+rather than borrow the host type. Its Solidity type (`Command.solType`) and its ABI encoding
+(`AbiType SolBytes`, below) are exactly `ByteArray`'s. The coercions both ways let it flow into
+every construct that takes raw bytes (`decode`, `keccak`, `call`) and let a raw result be bound
+under the domain name (`let b : SolBytes ← value raw`). -/
+structure SolBytes where
+  data : ByteArray
+  deriving DecidableEq, Inhabited
+
+/-- The empty `bytes` value (Solidity `""`/`new bytes(0)`), the value zero storage holds. -/
+def SolBytes.empty : SolBytes := ⟨ByteArray.empty⟩
+
+/-- The number of bytes (Solidity `b.length`); the DSL's `bytesLen(b)` reads it. -/
+def SolBytes.size (b : SolBytes) : Nat := b.data.size
+
+def SolBytes.ofBytes (b : ByteArray) : SolBytes := ⟨b⟩
+
+def SolBytes.toBytes (b : SolBytes) : ByteArray := b.data
+
+instance : Coe SolBytes ByteArray := ⟨SolBytes.toBytes⟩
+instance : Coe ByteArray SolBytes := ⟨SolBytes.ofBytes⟩
+
+/-- A Solidity `bool` as a domain type, its first constructor `false` being the value zero
+storage holds (the derived `Inhabited`). Its Solidity type (`Command.solType`) and its ABI
+encoding (`AbiType SolBool`, below) are exactly `Bool`'s. The coercions both ways let it stand
+wherever the DSL needs a condition (`require`, `if`, `? :`, `!`, `&&`, `||`) and let a `Bool`
+result or literal be bound or stored under the domain name. -/
+inductive SolBool where
+  | false
+  | true
+  deriving DecidableEq, Inhabited, Repr
+
+def SolBool.toBool : SolBool → Bool
+  | .false => Bool.false
+  | .true => Bool.true
+
+def SolBool.ofBool : Bool → SolBool
+  | Bool.false => .false
+  | Bool.true => .true
+
+instance : Coe SolBool Bool := ⟨SolBool.toBool⟩
+instance : Coe Bool SolBool := ⟨SolBool.ofBool⟩
+
 /-- An unsigned word: its width, its number, and the word of a number below the bound. -/
 class Word (α : Type) where
   bits : Nat
@@ -341,6 +385,19 @@ instance : AbiType Bool where
     | some 0 => some false
     | some 1 => some true
     | _ => none
+
+/-- `bytes`, encoded and decoded exactly as the `ByteArray` it carries. -/
+instance : AbiType SolBytes where
+  solidityName := "bytes"
+  dynamic := true
+  encode x := AbiType.encode x.data
+  decode b := (AbiType.decode (α := ByteArray) b).map SolBytes.mk
+
+/-- `bool`, encoded and decoded exactly as the `Bool` it stands for. -/
+instance : AbiType SolBool where
+  solidityName := "bool"
+  encode x := AbiType.encode x.toBool
+  decode b := (AbiType.decode (α := Bool) b).map SolBool.ofBool
 
 /-! ## The monad -/
 

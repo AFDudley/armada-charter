@@ -17,3 +17,4 @@ import CharterTest.NitroParity
 import CharterTest.MachineCtxTest
 import CharterTest.ResultPairTest
 import CharterTest.MachineEnvImmTest
+import CharterTest.SolBytesBool

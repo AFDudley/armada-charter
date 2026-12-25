@@ -53,6 +53,10 @@ deployment, not threaded through any call's arguments or mutable state. -/
 def ImmIncPre (ctxv : Env × ImmCounterSol.Immutables) (s : ImmCounterState) : Prop :=
   ctxv.1.caller = ctxv.2.owner ∧ s.count + 1 < 2 ^ 256
 
+instance (ctxv : Env × ImmCounterSol.Immutables) (s : ImmCounterState) :
+    Decidable (ImmIncPre ctxv s) :=
+  inferInstanceAs (Decidable (ctxv.1.caller = ctxv.2.owner ∧ s.count + 1 < 2 ^ 256))
+
 def ImmIncEffect (ctxv : Env × ImmCounterSol.Immutables) (s : ImmCounterState)
     (_h : ImmIncPre ctxv s) : ImmCounterState :=
   { s with count := s.count + 1 }

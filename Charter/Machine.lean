@@ -24,7 +24,8 @@
   the command, and the command's own commands fail to elaborate without a proof term for each.
 
   The command generates, under the namespace `Name`: the dispatch inductive `Name.Call`; the
-  exhaustive dependent-`if` dispatch `Name.apply`; one equation lemma `Name.apply_<call>_equation`
+  exhaustive dependent-`if` dispatch `Name.apply`, a computable `def` (so every `pre` needs a
+  `Decidable` instance); one equation lemma `Name.apply_<call>_equation`
   for each call (by `rfl`, as `Pool.apply`'s own equations do); `Name.machine : Charter.Machine S`
   and `Name.Reachable`; one preservation obligation `Name.<call>_preserves` and one can-happen
   obligation `Name.<call>_can_happen` for each call; and the composite corollary
@@ -218,20 +219,21 @@ def elabMachine : CommandElab := fun stx => do
     s!"  | {c.name.getId}{binderListText c.binders}\n")
   elabCommandText s!"inductive {ns}.Call where\n{ctorsText}"
   -- `Name.apply`: the exhaustive dependent-`if` dispatch (PE3), over `ctxv` too when `ctx` is
-  -- declared. `open Classical` covers a `pre` with no computable `Decidable` instance, as a
-  -- generic command must (an instance supplies its own instance when it has one, which
-  -- typeclass search prefers over the low-priority classical fallback).
+  -- declared. It is an ordinary computable `def`: every `pre` must have a `Decidable` instance
+  -- (an instance supplies one for its own `pre`, e.g. `inferInstanceAs` over the unfolded
+  -- proposition), and a `pre` without one is an elaboration error here rather than a silent
+  -- classical, noncomputable dispatch.
   let applyArmsText := String.join (calls.toList.map fun c =>
     let args := argNamesText c.binders
     s!"  | .{c.name.getId}{args} => \
       if h : ({termText c.pre}) {ca}s{args} then some (({termText c.effect}) {ca}s{args} h) \
       else none\n")
-  elabCommandText s!"open Classical in\nnoncomputable def {ns}.apply {cp}(s : {sTy}) : \
+  elabCommandText s!"def {ns}.apply {cp}(s : {sTy}) : \
     {ns}.Call → Option {sTy}\n{applyArmsText}"
   -- One equation lemma per call, by `rfl`: `Name.apply` is already in the dependent-`if` form.
   for c in calls do
     let args := argNamesText c.binders
-    elabCommandText s!"open Classical in\ntheorem {ns}.apply_{c.name.getId}_equation \
+    elabCommandText s!"theorem {ns}.apply_{c.name.getId}_equation \
       {cp}(s : {sTy}){binderListText c.binders} : \
       {ns}.apply {ca}s (.{c.name.getId}{args}) = \
       if h : ({termText c.pre}) {ca}s{args} then some (({termText c.effect}) {ca}s{args} h) \

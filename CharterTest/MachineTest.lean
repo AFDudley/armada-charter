@@ -37,6 +37,9 @@ def VaultGenesis : VaultState := { balance := 0, totalDeposited := 0, totalWithd
 precondition: none). -/
 def DepositPre (_s : VaultState) (_amount : UInt256) : Prop := True
 
+instance (s : VaultState) (amount : UInt256) : Decidable (DepositPre s amount) :=
+  inferInstanceAs (Decidable True)
+
 /-- The balance and the running deposit total both grow by `amount`. -/
 def DepositEffect (s : VaultState) (amount : UInt256) (_h : DepositPre s amount) : VaultState :=
   { s with
@@ -44,6 +47,9 @@ def DepositEffect (s : VaultState) (amount : UInt256) (_h : DepositPre s amount)
 
 /-- `withdraw`: the amount must be at most the current balance (`Step.withdraw`'s own `hbal`). -/
 def WithdrawPre (s : VaultState) (amount : UInt256) : Prop := amount.val.val ≤ s.balance
+
+instance (s : VaultState) (amount : UInt256) : Decidable (WithdrawPre s amount) :=
+  inferInstanceAs (Decidable (amount.val.val ≤ s.balance))
 
 /-- The balance and the running withdrawal total both move by `amount`; `WithdrawPre` is the
 only place `amount ≤ s.balance` is checked, so the subtraction here never wraps on a legal
@@ -75,6 +81,10 @@ machine Vault
 #check (Vault.Reachable : VaultState → Prop)
 #check (Vault.init_establishes : Vault.Invariant Vault.init)
 #check (Vault.invariant_reachable : ∀ s, Vault.Reachable s → Vault.Invariant s)
+
+-- `Vault.apply` is computable: it runs, with no classical choice in the dispatch.
+#guard (Vault.apply VaultGenesis (.deposit 5)).map (·.balance) == some 5
+#guard (Vault.apply VaultGenesis (.withdraw 1)).isNone
 
 /-- A withdraw of more than the balance fails. -/
 example (s : VaultState) (amount : UInt256) (h : s.balance < amount.val.val) :

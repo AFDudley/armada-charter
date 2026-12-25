@@ -192,8 +192,13 @@ partial def solType (structs : IO.Ref StructTable) (ty : Expr) : MetaM Sol.SolTy
   | some ``Charter.Bytes4 => return .bytes4
   | some ``Charter.Address => return .address
   | some ``Bool => return .bool
+  -- `SolBool`/`SolBytes` are the domain names of `bool`/`bytes` (`Charter/Contract.lean`): the
+  -- same Solidity type as `Bool`/`ByteArray`, never the enum/struct the generic arms below
+  -- would otherwise make of them.
+  | some ``Charter.SolBool => return .bool
   | some ``Nat => return .uint256
   | some ``ByteArray => return .bytes
+  | some ``Charter.SolBytes => return .bytes
   | some ``String => return .string
   | some ``List => return .dynArray (← solType structs args[0]!)
   | some ``Option =>
@@ -618,8 +623,10 @@ def transRhs (c : Ctx) (x : Ident) (ty : Term) (rhs₀ : Syntax) :
     return (← `(Charter.Contract.decode (α := $ty) $ld $(c.err e)),
       #[← decl (← `(Charter.Sol.Expr.abiDecode $sd $sty))])
   else if k == ``valueR then
+    -- The ascription to the declared type is where a host value meets its domain name
+    -- (`let f : SolBool ← value (a == b)`): a coercion is inserted only when the types differ.
     let (lv, sv) ← transExpr c ⟨rhs[1]⟩
-    return (← `(pure $lv), #[← decl sv])
+    return (← `(pure ($lv : $ty)), #[← decl sv])
   else if k == ``widenR then
     let (lv, sv) ← transExpr c ⟨rhs[1]⟩
     return (← `(pure (Charter.Word.widen $lv)), #[← decl sv])
@@ -959,8 +966,8 @@ partial def transStmt (c : Ctx) (stx : TSyntax `charter_stmt) :
     return (#[
         (some (tmp, ← `(Bool × ByteArray)),
           ← `(Charter.Contract.tryStaticCallSelector $lt $lsel $argsData)),
-        (some (okId, okTy), ← `(pure $tmp.1)),
-        (some (outId, outTy), ← `(pure $tmp.2))],
+        (some (okId, okTy), ← `(pure ($tmp.1 : $okTy))),
+        (some (outId, outTy), ← `(pure ($tmp.2 : $outTy)))],
       #[← `(Charter.Sol.Stmt.tryStaticCall $(strLit okId) $(strLit outId) $st
           (Charter.Sol.Expr.encodeWithSelector $ssel $(← quoteList (parts.map (·.2)))))])
   else if k == ``retPairS then

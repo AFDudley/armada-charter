@@ -28,6 +28,9 @@ own `UInt256` bound (the precondition mirrors exactly when `CounterSol.increment
 no `ctx` cannot even state). -/
 def IncPre (ctxv : Env) (s : CounterState) : Prop := ctxv.caller = s.owner ∧ s.count + 1 < 2 ^ 256
 
+instance (ctxv : Env) (s : CounterState) : Decidable (IncPre ctxv s) :=
+  inferInstanceAs (Decidable (ctxv.caller = s.owner ∧ s.count + 1 < 2 ^ 256))
+
 def IncEffect (ctxv : Env) (s : CounterState) (_h : IncPre ctxv s) : CounterState :=
   { s with count := s.count + 1 }
 

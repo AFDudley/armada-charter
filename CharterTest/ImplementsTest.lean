@@ -28,6 +28,9 @@ bound contract actually succeed (armada-laconic `labbook/2026-12-09-charter-full
 scope.md` Ruling 1, the defect `implements … via` closes). -/
 def DepositPre (s : DVaultState) (amount : UInt256) : Prop := s.balance + amount.val.val < 2 ^ 256
 
+instance (s : DVaultState) (amount : UInt256) : Decidable (DepositPre s amount) :=
+  inferInstanceAs (Decidable (s.balance + amount.val.val < 2 ^ 256))
+
 def DepositEffect (s : DVaultState) (amount : UInt256) (_h : DepositPre s amount) : DVaultState :=
   { balance := s.balance + amount.val.val }
 
@@ -117,6 +120,10 @@ instance : Inhabited StrippedState := ⟨⟨0⟩⟩
 def StrippedInvariant (_s : StrippedState) : Prop := True
 
 def StrippedDepositPre (_s : StrippedState) (_amount : UInt256) : Prop := True
+
+instance (s : StrippedState) (amount : UInt256) : Decidable (StrippedDepositPre s amount) :=
+  inferInstanceAs (Decidable True)
+
 def StrippedDepositEffect (s : StrippedState) (amount : UInt256)
     (_h : StrippedDepositPre s amount) : StrippedState := { balance := s.balance + amount.val.val }
 
